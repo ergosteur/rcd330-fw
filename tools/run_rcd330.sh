@@ -26,6 +26,7 @@ PROFILE_ENV=()
 VIP_IMAGE=""
 VIP_DFLASH=""
 VIP_GDB=""
+EMU_OVERLAY_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -84,6 +85,19 @@ while [[ $# -gt 0 ]]; do
         --usb=*)
             USB_IMG="${1#*=}"
             shift
+            ;;
+        --fakesink|--gst-logs)
+            # emulator-only rootfs tweaks, see tools/emu_overlay.sh
+            EMU_OVERLAY_ARGS+=("$1")
+            shift
+            ;;
+        --overlay-add)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --overlay-add requires SRC:DEST" >&2
+                exit 1
+            fi
+            EMU_OVERLAY_ARGS+=(--add "$2")
+            shift 2
             ;;
         --headless)
             HEADLESS=1
@@ -175,7 +189,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -*)
             echo "Unknown option: $1" >&2
-            echo "Usage: $0 [<firmware.tar>] [--fw <firmware.tar>] [--coding-file <path>] [--dry-run] [--rebuild] [--sd <sd_img>] [--usb <usb_img>] [--headless] [--monitor <unix-socket>] [--qmp <unix-socket>] [--hmi <path>] [--profile-env KEY=VAL]... [--vip-image <path>] [--vip-dflash <path>] [--vip-gdb <port>]" >&2
+            echo "Usage: $0 [<firmware.tar>] [--fw <firmware.tar>] [--coding-file <path>] [--dry-run] [--rebuild] [--sd <sd_img>] [--usb <usb_img>] [--headless] [--fakesink] [--gst-logs] [--overlay-add SRC:DEST]... [--monitor <unix-socket>] [--qmp <unix-socket>] [--hmi <path>] [--profile-env KEY=VAL]... [--vip-image <path>] [--vip-dflash <path>] [--vip-gdb <port>]" >&2
             exit 1
             ;;
         *)
@@ -328,6 +342,14 @@ else
     if [[ -z "$VIP_DFLASH" ]]; then
         VIP_DFLASH="$CACHE_DIR/vip_dflash.bin"
     fi
+fi
+
+if [[ ${#EMU_OVERLAY_ARGS[@]} -gt 0 ]]; then
+    EMU_ROOTFS="$CACHE_DIR/rootfs_emu_overlay.cpio.gz"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        "$ROOT_DIR/tools/emu_overlay.sh" --base "$ROOTFS" --out "$EMU_ROOTFS" "${EMU_OVERLAY_ARGS[@]}"
+    fi
+    ROOTFS="$EMU_ROOTFS"
 fi
 
 QEMU_CMD=(
