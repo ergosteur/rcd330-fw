@@ -6,7 +6,7 @@ QEMU_BIN="$ROOT_DIR/qemu/build/qemu-system-arm"
 QEMU_RH850_BIN="$ROOT_DIR/qemu/build/qemu-system-rh850"
 GUI_BIN="$ROOT_DIR/build/gui/rcd330_gui"
 VIP_PORT="${QEMU_VIP_PORT:-4444}"
-VNC_PORT="${QEMU_VNC_PORT:-5900}"
+VNC_PORT="${QEMU_VNC_PORT:-5905}"
 if ! [[ "$VNC_PORT" =~ ^[0-9]+$ ]] || (( VNC_PORT < 5900 )); then
     echo "Error: QEMU_VNC_PORT must be an integer >= 5900 (got: $VNC_PORT)" >&2
     exit 1
@@ -332,6 +332,7 @@ fi
 
 QEMU_CMD=(
     "$QEMU_BIN"
+    -L "$ROOT_DIR/qemu/pc-bios"
     -M rcd330
     -smp 1
     -kernel "$ZIMAGE"
