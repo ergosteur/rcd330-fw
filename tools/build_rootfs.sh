@@ -361,8 +361,14 @@ fi
 # Strip installer-only files not needed inside runtime initramfs
 rm -rf "$STAGE_DIR/u-boot.bin" "$STAGE_DIR/vipImage.bin" "$STAGE_DIR/config.txt" "$STAGE_DIR/script"
 
-# Overlay Factory Base Layer without writing through destination symlinks
-(cd "$FACTORY_BASE_STAGE" && tar -cf - .) | (cd "$STAGE_DIR" && tar -Uxf -)
+# Overlay Factory Base Layer without writing through destination symlinks.
+# NB: GNU tar 1.35 (Fedora) makes --unlink-first (-U) attempt to unlink
+# directory members too -- including the archive's "." entry -- which fails
+# with EINVAL on "." and ENOTEMPTY on populated dirs. --overwrite replaces
+# existing files and swaps a dest symlink for the overlay's real entry in
+# place (no write-through), while --keep-directory-symlink avoids clobbering
+# dir symlinks; together they match -U's intent portably across tar versions.
+(cd "$FACTORY_BASE_STAGE" && tar -cf - .) | (cd "$STAGE_DIR" && tar --overwrite --keep-directory-symlink -xf -)
 
 # Ensure /lib/ld-linux.so.3 is a real file so Linux 3.0.35 execve always finds PT_INTERP
 if [[ -f "$STAGE_DIR/lib/ld-2.13.so" ]]; then
@@ -402,6 +408,36 @@ export QWS_MOUSE_PROTO=Tslib:/dev/event1
 export QWS_DISPLAY=LinuxFb:/dev/fb0
 EOF
 chmod 644 "$STAGE_DIR/etc/profile"
+
+# Local addition: firmware patched with libmedia_fixes.so (RCD330-Noname-Firwmare
+# diagnostic builds) redirects opt/hmi's and opt/media's stdout/stderr into
+# /tmp/gst_logs/{hmi,media}_NNNN.log, so their OptLogInit banners, HMI_START and
+# the gl_fb_shim eglSwapBuffers lines never reach the serial console and a healthy
+# boot looks hung after AAP_Application. Mirror those logs back to the console.
+if [[ -e "$STAGE_DIR/opt/lib/libmedia_fixes.so" ]] && [[ -f "$STAGE_DIR/opt/launch.sh" ]] && \
+   ! grep -q 'RCD330_EMU_LOG_MIRROR' "$STAGE_DIR/opt/launch.sh"; then
+    {
+        head -n 1 "$STAGE_DIR/opt/launch.sh"
+        cat << 'EOF'
+# RCD330_EMU_LOG_MIRROR: copy libmedia_fixes stdio captures to the serial console
+(
+  seen=""
+  while true; do
+    for f in /tmp/gst_logs/hmi_*.log /tmp/gst_logs/media_*.log; do
+      [ -e "$f" ] || continue
+      case " $seen " in *" $f "*) continue ;; esac
+      seen="$seen $f"
+      tail -n +1 -f "$f" > /dev/console 2>&1 &
+    done
+    sleep 2
+  done
+) &
+EOF
+        tail -n +2 "$STAGE_DIR/opt/launch.sh"
+    } > "$STAGE_DIR/opt/launch.sh.new"
+    mv -f "$STAGE_DIR/opt/launch.sh.new" "$STAGE_DIR/opt/launch.sh"
+    chmod 755 "$STAGE_DIR/opt/launch.sh"
+fi
 
 ln -sf sbin/init "$STAGE_DIR/init"
 
