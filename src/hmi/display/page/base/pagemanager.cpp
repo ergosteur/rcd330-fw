@@ -4,6 +4,7 @@
 #include <QtCore/QMutexLocker>
 
 #include "control_logic/subsystem/display/vdisplayproxy.h"
+#include "control_logic/subsystem/media/vmediaproxy.h"
 #include "control_logic/subsystem/power/vpowerproxy.h"
 #include "control_logic/subsystem/proxy_decoders.h"
 #include "display/igdt/extend/igdt_wrapper.h"
@@ -18,6 +19,47 @@
 #include "display/page/tuner/vtunerstationlist.h"
 #include "display/page/tuner/vtunerstationupdate.h"
 #include "display/page/tuner/vtunerstorepreset.h"
+#include "display/page/media/vmedia_main_overview.h"
+#include "display/page/media/vmediabrwpage.h"
+#include "display/page/media/vmedia_bt_setup_device_selection.h"
+#include "display/page/media/vmedia_setup.h"
+#include "display/page/keypad/vkeypad_textspellersetup.h"
+#include "display/page/phone/vbtprofileselectionpage.h"
+#include "display/page/phone/vbtsearchresultpage.h"
+#include "display/page/phone/vphonecallstackpage.h"
+#include "display/page/phone/vphonecallstackupdatepage.h"
+#include "display/page/phone/vphonecontactpage.h"
+#include "display/page/phone/vphonecontactupdatepage.h"
+#include "display/page/phone/vphonemaindialpage.h"
+#include "display/page/phone/vphonemainpage.h"
+#include "display/page/phone/vphonesetupselection.h"
+#include "display/page/phone/vphonevoicedialpage.h"
+#include "display/page/phone_setup/veditfavoritepage.h"
+#include "display/page/phone_setup/vpaireddevicespage.h"
+#include "display/page/phone_setup/vphonesetupbluetoothsetupmainpage.h"
+#include "display/page/phone_setup/vphonesetupinternalringtonepage.h"
+#include "display/page/phone_setup/vphonesetuppage.h"
+#include "display/page/phone_setup/vphonesetupprofilepage.h"
+#include "display/page/phone_setup/vprofiledeletepage.h"
+#include "display/page/popup/vbtenablea2dppop.h"
+#include "display/page/popup/vbtswdlerrorpop.h"
+#include "display/page/popup/vconfirmbtswdlinprogress.h"
+#include "display/page/popup/vconfirmbtunableconnecta2dp.h"
+#include "display/page/popup/vconfirmprofileunableconnectpop.h"
+#include "display/page/popup/vincomingcallpop.h"
+#include "display/page/popup/vinfoscontacterrgeneralpop.h"
+#include "display/page/popup/vphoneactivecallhandoverpop.h"
+#include "display/page/popup/vphonecallextpop.h"
+#include "display/page/popup/vphonenotinstalledpop.h"
+#include "display/page/media/vmedia_btactivecall_pop.h"
+#include "display/page/media/vpopup_com.h"
+#include "display/page/popup/vconfirmmediarcperrornofiles.h"
+#include "display/page/popup/vconfirmmixrepeatsubfolder.h"
+#include "display/page/system_setup/vsystemmedia_error_popuppage.h"
+#include "display/page/system_setup/vsystemmedialoadingpopuppage.h"
+#include "display/page/system_setup/vsystemmedianoaudiofilespopuppage.h"
+#include "control_logic/subsystem/audio/vaudioproxy.h"
+#include "control_logic/subsystem/bt/vbtproxy.h"
 #include "service/osal/osal_api.h"
 
 namespace {
@@ -39,15 +81,59 @@ const uint8_t kScrTunerSetup = 0xfa;
 const uint8_t kScrStationList = 0xfb;
 const uint8_t kScrStationUpdate = 0xfc;
 const uint8_t kScrTunerStorePreset = 0xfd;
+const uint8_t kScrMediaMain = 0x52;
+const uint8_t kScrMediaBrowse = 0x4f;
+const uint8_t kScrMediaSetup = 0x53;
+const uint8_t kScrMediaBtSelection = 0x50;
+// The media popup screens (layer 18).
+const uint8_t kScrPopupCom = 0x00;
+const uint8_t kScrMediaError = 0x51;
+const uint8_t kScrMediaErrorNoFiles = 0x77;
+const uint8_t kScrBtActiveCall = 0x7f;
+const uint8_t kScrMixRepeatSubfolder = 0xb5;
+const uint8_t kScrCdDeviceError = 0xc8;
+const uint8_t kScrMediaLoading = 0xc9;
+const uint8_t kScrNoAudioFiles = 0xca;
+const uint8_t kScrSdDeviceError = 0xcb;
+const uint8_t kScrUsbDeviceError = 0xcc;
 
 VPageManager* g_pageManager = 0;    // 0x009704e0
 bool g_phase3Logged[256];           // ours: ShowPage log-once per missing page
+
+// Case 0x52 of ShowPage (0x0002c34c): may the existing media page (built
+// for page_channel) stay for the actual audio channel? has_screen_b9: page
+// 0xb9 exists (checked while the audio mode is 0x0e / 0x11). Name is ours.
+bool MediaMainPageReusable(int page_channel, int actual, bool has_screen_b9) {
+    const uint8_t mode = VAudioProxy::Instance()->GetAudioMode();
+    if ((mode == 0x0e || mode == 0x11) && has_screen_b9) return actual == page_channel;
+    switch (actual) {
+    case 3:
+    case 5:
+    case 6:
+    case 7:
+        if (VPowerProxy::Instance()->GetPowerState() == 7) return actual == page_channel;
+        return actual == page_channel && VMediaProxy::Instance()->GetState().play_started != 0;
+    case 4:
+    case 0x10:
+        return actual == page_channel;
+    case 8:
+        return page_channel == actual && VBTProxy::Instance()->GetState().player_ready;
+    default:
+        return true;
+    }
+}
 
 } // namespace
 
 // 0x0002b2a4 VPageManager::VPageManager
 VPageManager::VPageManager()
-    : QObject(0), m_top(0), m_inserting(0), m_force_show(false), m_deferred_delete(0), m_mutex(QMutex::Recursive) {
+    : QObject(0),
+      m_top(0),
+      m_inserting(0),
+      m_force_show(false),
+      m_popup_message(0),
+      m_deferred_delete(0),
+      m_mutex(QMutex::Recursive) {
     for (int i = 0; i < kLayerCount; ++i) {
         m_layers[i].page = 0;
         m_layers[i].scr_id = kNoScreen;
@@ -61,6 +147,34 @@ VPageManager::VPageManager()
     // 0x00453608, 0xfa -> 0x001743cc at 0x00453614, 0xfb -> 0x0016b56c at
     // 0x00453620, 0xfc -> 0x0017375c at 0x0045362c, 0xfd -> 0x00178404 at
     // 0x00453638); ours registers them with the page manager.
+    hmi_wrapper_igdt_set_screen_key_handler(0x05, VBtProfileSelectionPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x06, VPhoneMainDialPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x07, VBtSearchResultPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x5d, VPhoneSetupBluetoothSetupMainPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x5e, VPhoneCallStackPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x5f, VPhoneCallStackUpdatePage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x60, VPhoneContactPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x61, VPhoneContactUpdatePage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x63, VPhoneMainPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x64, VEditFavoritePage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x65, VPhoneSetupInternalRingTonePage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x66, VPhoneSetupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x67, VPairedDevicesPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x68, VProfileDelPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x69, VPhoneSetupProfilePage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x6a, VPhoneSetupSelection::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x6c, VPhoneVoiceDialPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x7a, vPhoneCallExt::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x8d, VInfoScontactErrGeneralPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x8e, VBTSwdlErrorPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x8f, VPhoneActiveCallHandoverPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0x92, VPhoneNotInstalledPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xac, VBTEnableA2dpPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xaf, vconfirmbtswdlinprogress::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xb0, VConfirmBTUnableConnectA2dp::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xb9, VIncomingCallPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xbd, VConfirmProfileUnableConnectPop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(0xf5, VKeypad_TextSpellerSetupPage::IgdtKeyHandler);
     hmi_wrapper_igdt_set_screen_key_handler(kScrTunerAutoStore, VTunerAutoStorePage::IgdtKeyHandler);
     hmi_wrapper_igdt_set_screen_key_handler(kScrTunerDeletePreset, VTunerDeletePresetPage::IgdtKeyHandler);
     hmi_wrapper_igdt_set_screen_key_handler(kScrTuner, VTunerMainPage::IgdtKeyHandler);
@@ -68,6 +182,20 @@ VPageManager::VPageManager()
     hmi_wrapper_igdt_set_screen_key_handler(kScrStationList, VTunerStationListPage::IgdtKeyHandler);
     hmi_wrapper_igdt_set_screen_key_handler(kScrStationUpdate, VTunerStationUpdatePage::IgdtKeyHandler);
     hmi_wrapper_igdt_set_screen_key_handler(kScrTunerStorePreset, VTunerStorePresetPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaMain, VMediaMainOverview::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaBrowse, VMediaBrwPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaSetup, VMediaSetup::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaBtSelection, VMediaBtSetupDeviceSelection::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrPopupCom, vpopup_com::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaError, VSystemMediaErrorPopupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaErrorNoFiles, VConfirmMediaErrorNoFiles::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrBtActiveCall, vmedia_btactivecall_pop::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMixRepeatSubfolder, VComfirmMixRepeatSubfolder::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrCdDeviceError, VSystemMediaCDDeviceErrorPopupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrMediaLoading, VSystemMediaLoadingPopupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrNoAudioFiles, VSystemMediaNoAudioFilesPopupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrSdDeviceError, VSystemMediaSDDeviceErrorPopupPage::IgdtKeyHandler);
+    hmi_wrapper_igdt_set_screen_key_handler(kScrUsbDeviceError, VSystemMediaUSBDeviceErrorPopupPage::IgdtKeyHandler);
     // TODO(phase3x): stock has a key handler for almost every screen; each
     // page's plan registers its own. Already-ported screens without theirs:
     // 0x03 AppConnectInfo (0x00345a58) and 0x04 AppNoConn (0x0033a58c);
@@ -147,6 +275,17 @@ bool VPageManager::HasScreenEntry(uint8_t scr_id) const {
     return false;
 }
 
+// 0x0002be30 VPageManager::IsScreenCovered
+// Name is ours.
+bool VPageManager::IsScreenCovered(uint8_t scr_id) const {
+    QMutexLocker lock(&m_mutex);
+    const VDisplayProxy* display = VDisplayProxy::Instance();
+    for (int layer = IgdtScreenLayer(g_igdtTablesVw, scr_id) + 1; layer <= m_top && layer < kLayerCount; ++layer) {
+        if (m_layers[layer].active && !display->IsPopupScreen(m_layers[layer].scr_id)) return true;
+    }
+    return false;
+}
+
 // 0x0002bbf8 VPageManager::IsScreenInStack
 bool VPageManager::IsScreenInStack(uint8_t scr_id) const {
     QMutexLocker lock(&m_mutex);
@@ -183,7 +322,37 @@ void VPageManager::ShowPage(uint8_t scr_id) {
     }
     VBasePage* page = 0;
     bool reuse = false;
+    if (scr_id == kScrMediaMain) {
+        // Case 0x52 of the stock switch: keep the media page while it shows
+        // the actual channel, else close it and build a new one.
+        VMediaMainOverview* existing_media = dynamic_cast<VMediaMainOverview*>(FindPage(scr_id));
+        if (existing_media) {
+            const int actual = VAudioProxy::Instance()->GetActualAudioChannel();
+            log_simple("INFO", " ==== HMI ==== INFO: [Page Manager] pagechannage = %d, acturalchannal = %d",
+                       existing_media->GetAudioChannel(), actual);
+            if (MediaMainPageReusable(existing_media->GetAudioChannel(), actual, FindPage(0xb9) != 0)) {
+                reuse = true;
+            } else {
+                ClosePage(scr_id);
+            }
+        }
+    }
     switch (scr_id) {
+    case kScrMediaMain:
+        if (!reuse) page = new VMediaMainOverview();
+        break;
+    case kScrMediaBrowse:
+        // Case 0x4f of the stock switch: an existing browse page stays as
+        // it is (the knob on the media page asks to show it again).
+        if (FindPage(scr_id)) return;
+        page = new VMediaBrwPage();
+        break;
+    case kScrMediaSetup:
+        page = new VMediaSetup();
+        break;
+    case kScrMediaBtSelection:
+        page = new VMediaBtSetupDeviceSelection();
+        break;
     case kScrAppConnectInfo:
         page = new vAppConnectInfo();
         break;
@@ -214,6 +383,153 @@ void VPageManager::ShowPage(uint8_t scr_id) {
         break;
     case kScrTunerStorePreset:
         page = new VTunerStorePresetPage();
+        break;
+    case kScrPopupCom:
+        page = new vpopup_com();
+        break;
+    case kScrMediaError:
+        // Any entry with screen 0x51 is reused, like screen 4.
+        for (int i = 0; i < kLayerCount; ++i) {
+            if (m_layers[i].scr_id == kScrMediaError) reuse = true;
+        }
+        if (!reuse) page = new VSystemMediaErrorPopupPage();
+        break;
+    case kScrMediaErrorNoFiles:
+        page = new VConfirmMediaErrorNoFiles();
+        break;
+    case kScrBtActiveCall:
+        page = new vmedia_btactivecall_pop();
+        break;
+    case kScrMixRepeatSubfolder:
+        page = new VComfirmMixRepeatSubfolder();
+        break;
+    case kScrCdDeviceError:
+        page = new VSystemMediaCDDeviceErrorPopupPage();
+        break;
+    case kScrMediaLoading:
+        page = new VSystemMediaLoadingPopupPage();
+        break;
+    case kScrNoAudioFiles:
+        if (FindPage(scr_id)) return;
+        page = new VSystemMediaNoAudioFilesPopupPage();
+        break;
+    case kScrSdDeviceError:
+        page = new VSystemMediaSDDeviceErrorPopupPage();
+        break;
+    case kScrUsbDeviceError:
+        page = new VSystemMediaUSBDeviceErrorPopupPage();
+        break;
+    case 0x05:
+        if (FindPage(scr_id)) return;
+        page = new VBtProfileSelectionPage();
+        break;
+    case 0x06:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneMainDialPage();
+        break;
+    case 0x07:
+        if (FindPage(scr_id)) return;
+        page = new VBtSearchResultPage();
+        break;
+    case 0x5d:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneSetupBluetoothSetupMainPage();
+        break;
+    case 0x5e:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneCallStackPage();
+        break;
+    case 0x5f:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneCallStackUpdatePage();
+        break;
+    case 0x60:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneContactPage();
+        break;
+    case 0x61:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneContactUpdatePage();
+        break;
+    case 0x63:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneMainPage();
+        break;
+    case 0x64:
+        if (FindPage(scr_id)) return;
+        page = new VEditFavoritePage();
+        break;
+    case 0x65:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneSetupInternalRingTonePage();
+        break;
+    case 0x66:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneSetupPage();
+        break;
+    case 0x67:
+        if (FindPage(scr_id)) return;
+        page = new VPairedDevicesPage();
+        break;
+    case 0x68:
+        if (FindPage(scr_id)) return;
+        page = new VProfileDelPage();
+        break;
+    case 0x69:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneSetupProfilePage();
+        break;
+    case 0x6a:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneSetupSelection();
+        break;
+    case 0x6c:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneVoiceDialPage();
+        break;
+    case 0x7a:
+        if (FindPage(scr_id)) return;
+        page = new vPhoneCallExt();
+        break;
+    case 0x8d:
+        if (FindPage(scr_id)) return;
+        page = new VInfoScontactErrGeneralPop();
+        break;
+    case 0x8e:
+        if (FindPage(scr_id)) return;
+        page = new VBTSwdlErrorPop();
+        break;
+    case 0x8f:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneActiveCallHandoverPop();
+        break;
+    case 0x92:
+        if (FindPage(scr_id)) return;
+        page = new VPhoneNotInstalledPop();
+        break;
+    case 0xac:
+        if (FindPage(scr_id)) return;
+        page = new VBTEnableA2dpPop();
+        break;
+    case 0xaf:
+        if (FindPage(scr_id)) return;
+        page = new vconfirmbtswdlinprogress();
+        break;
+    case 0xb0:
+        if (FindPage(scr_id)) return;
+        page = new VConfirmBTUnableConnectA2dp();
+        break;
+    case 0xb9:
+        if (FindPage(scr_id)) return;
+        page = new VIncomingCallPop();
+        break;
+    case 0xbd:
+        if (FindPage(scr_id)) return;
+        page = new VConfirmProfileUnableConnectPop();
+        break;
+    case 0xf5:
+        if (FindPage(scr_id)) return;
+        page = new VKeypad_TextSpellerSetupPage();
         break;
     default:
         // A screen in kPhase2PageScreens without a case here is a bug.
@@ -247,6 +563,14 @@ void VPageManager::ForceShowPage(uint8_t scr_id) {
         ShowPage(scr_id);
     }
     RemovePagesAbove(layer);
+    m_force_show = false;
+}
+
+// 0x0002bcec VPageManager::RemovePagesAboveScreen
+void VPageManager::RemovePagesAboveScreen(uint8_t scr_id) {
+    QMutexLocker lock(&m_mutex);
+    m_force_show = true;
+    RemovePagesAbove(IgdtScreenLayer(g_igdtTablesVw, scr_id));
     m_force_show = false;
 }
 

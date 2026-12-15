@@ -4,9 +4,12 @@
 #include <QtCore/QTimer>
 
 #include "control_logic/vcontroltask.h"
+#include "control_logic/subsystem/bt/vbtproxy.h"
+#include "control_logic/subsystem/display/vdisplayproxy.h"
 #include "display/igdt/extend/igdt_wrapper.h"
 #include "display/multitouch/vmultitouch.h"
 #include "display/page/base/pagemanager.h"
+#include "display/page/media/vmediabrwpage.h"
 
 namespace {
 
@@ -55,6 +58,8 @@ void VDisplayTask::Init() {
             Qt::QueuedConnection);
     connect(this, SIGNAL(SigClosePage(unsigned char)), this, SLOT(OnClosePage(unsigned char)), Qt::QueuedConnection);
     connect(this, SIGNAL(SigRemoveAllPage()), this, SLOT(OnRemoveAllPage()), Qt::QueuedConnection);
+    // DEVIATION: stock connects it in 0x000633b4; ours with the others.
+    connect(this, SIGNAL(SigMediaPlayPauseNotify()), this, SLOT(SlotMediaPlayPauseNotify()), Qt::QueuedConnection);
     connect(m_multitouch, SIGNAL(SigTouchEvent(VMULTITOUCH_DATA)), this, SLOT(OnTouchEvent(VMULTITOUCH_DATA)),
             Qt::QueuedConnection);
     connect(this, SIGNAL(SigIgdtTouchEvent(uint, GFX_MGR02_TOUCH_QDATA)), this,
@@ -82,7 +87,7 @@ void VDisplayTask::InitializeSlot() {
     connect(m_display_timer, SIGNAL(timeout()), this, SLOT(OnDisplayTimeOut()), Qt::QueuedConnection);
     // TODO(phase3): the touch-scan, page-status and unsupported-popup timers
     // and the media / MFL / App-Connect / climate / phone-stack connections.
-    // TODO(phase3b): the MFL (steering-wheel) key slot 0x000658a4 (moc slot
+    // TODO(phase3f): the MFL (steering-wheel) key slot 0x000658a4 (moc slot
     // 0x45, keys 0x5b..0x5e / 0x9b..0x9e / 0xdb / 0xdc). It drives the media
     // pages 0x4f / 0x52 and, with tuner audio and the tuner page active,
     // the tuner page's inlined MFL{Next,Prev}{Short,LongPress,LongRelease}
@@ -107,6 +112,22 @@ void VDisplayTask::PostSubsystemMsg(uint8_t grp, uint8_t sub, const uint8_t* dat
     emit SigSubsystemNotifyMsg(msg);
 }
 
+// Media twin of PostSubsystemMsg: the same build with type 8.
+// 0x00063e54 VDisplayTask::PostMediaSubsystemMsg
+// Name is ours.
+void VDisplayTask::PostMediaSubsystemMsg(uint8_t grp, uint8_t sub, const uint8_t* data, uint16_t len) {
+    DISPLAY_MSG msg;
+    if (!PackDisplayMsgType(kDisplayMsgMedia, grp, sub, data, len, &msg)) return;
+    emit SigSubsystemNotifyMsg(msg);
+}
+
+// 0x00063f28 VDisplayTask::PostBtSubsystemMsg
+void VDisplayTask::PostBtSubsystemMsg(uint8_t grp, uint8_t sub, const uint8_t* data, uint16_t len) {
+    DISPLAY_MSG msg;
+    if (!PackDisplayMsgType(kDisplayMsgBt, grp, sub, data, len, &msg)) return;
+    emit SigSubsystemNotifyMsg(msg);
+}
+
 // TODO(phase3h): stock first handles type 3 with data {0x0c, 0x06} on a
 // non-zero platform type: when VDiagProxy::RecieveVmfMsg (0x001fe10c) has
 // armed the EOL touch-test flag 0x00969970, it clears it and runs 0x00064cf0,
@@ -114,6 +135,12 @@ void VDisplayTask::PostSubsystemMsg(uint8_t grp, uint8_t sub, const uint8_t* dat
 // (0x001fc340). Nothing posts type 3 yet.
 // 0x00064d74 VDisplayTask::SubsystemNotifyMsgSlot
 void VDisplayTask::SubsystemNotifyMsgSlot(DISPLAY_MSG msg) {
+    if (msg.type == kDisplayMsgBt && (msg.grp == 0x1f || msg.grp == 0x20) && msg.len > 2) {
+        VDisplayProxy* display = VDisplayProxy::Instance();
+        if (msg.sub == 0x44 && msg.data[0]) display->PushPage(0x6c);
+        if ((msg.sub == 0x44 || msg.sub == 8 || msg.sub == 0x15) &&
+            !VBTProxy::Instance()->GetState().voice_dial) display->RemovePage(0x6c);
+    }
     VPageManager::Instance()->DispatchMsg(msg);
 }
 
@@ -163,6 +190,18 @@ void VDisplayTask::OnTouchEvent(VMULTITOUCH_DATA data) {
 void VDisplayTask::OnIgdtTouchEvent(uint tag, GFX_MGR02_TOUCH_QDATA data) {
     const IgdtTouchEvent ev = {data.x, data.y, data.type};
     VPageManager::Instance()->OnIgdtTouchEvent(tag, ev);
+}
+
+// No origin tag: ours, the emit of stock signal stub 0x003afc90.
+void VDisplayTask::NotifyMediaPlayPause() {
+    emit SigMediaPlayPauseNotify();
+}
+
+// 0x000657ec VDisplayTask::SlotMediaPlayPauseNotify
+void VDisplayTask::SlotMediaPlayPauseNotify() {
+    VMediaBrwPage* page = dynamic_cast<VMediaBrwPage*>(VPageManager::Instance()->FindPage(0x4f));
+    if (!page) return;
+    page->RefreshForPlayPause();
 }
 
 // 0x000657dc VDisplayTask::SlotKeyEventNotify

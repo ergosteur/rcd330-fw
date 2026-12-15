@@ -99,6 +99,9 @@ public:
     // The same without a parent (the main page's push-up background).
     static CompositeItem* CreateComposite(uint8_t screen_id, uint32_t tag, int32_t x, int32_t y, int32_t w,
                                           int32_t h, int form);
+    // The same as a CompositeBackground (the media list rows' backgrounds).
+    static CompositeBackground* CreateCompositeBackground(ComplexControl* parent, uint8_t screen_id, uint32_t tag,
+                                                          int32_t x, int32_t y, int32_t w, int32_t h, int form);
     // A CompositeBackground without a parent (the station list rows).
     static CompositeBackground* CreateCompositeBackground(uint8_t screen_id, uint32_t tag, int32_t x, int32_t y,
                                                           int32_t w, int32_t h, int form);
@@ -114,10 +117,15 @@ public:
     static VSelectButtonCtrl* CreateSelectButton(uint8_t screen_id, uint32_t tag, int32_t x, int32_t y, int32_t w,
                                                  int32_t h, int form);
     static VDynamicItem* CreateDynamicItem(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
+    static VDynamicItem* CreateDynamicItem(uint8_t screen_id, uint32_t tag);
     static VDynamicButton* CreateDynamicButton(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
     static VCompositeTextCtrl* CreateCompositeText(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
+    // CreateImage(node, node tag) on (screen_id, tag), added to parent.
+    static IgdtImageItem* CreateImage(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
+    static IgdtImageItem* CreateImage(uint8_t screen_id, uint32_t tag);
     // CreateText(node, node tag) on (screen_id, tag), added to parent.
     static IgdtTextItem* CreateText(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
+    static IgdtTextItem* CreateText(uint8_t screen_id, uint32_t tag);
     // The same through ParentAddItem (a second stock body of it).
     static IgdtTextItem* CreateTextItem(ComplexControl* parent, uint8_t screen_id, uint32_t tag);
     // CreateMultiText on (screen_id, tag), added to parent (NULL: none).
@@ -136,6 +144,7 @@ public:
     static VSelectButtonCtrl* ParentAddItem(ComplexControl* parent, VSelectButtonCtrl* item);
     static VDynamicItem* ParentAddItem(ComplexControl* parent, VDynamicItem* item);
     static IgdtTextItem* ParentAddItem(ComplexControl* parent, IgdtTextItem* item);
+    static IgdtImageItem* ParentAddItem(ComplexControl* parent, IgdtImageItem* item);
     static VMultiTextCtrl* ParentAddItem(ComplexControl* parent, VMultiTextCtrl* item);
 };
 

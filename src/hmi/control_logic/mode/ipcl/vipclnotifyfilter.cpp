@@ -1,14 +1,14 @@
 // Stock source: control_logic/mode/ipcl/vipclnotifyfilter.cpp
 //
-// Phase 2 ports the key state machine, RADIO, APP and the tune keys. Phone,
-// CarPlay / Android Auto / CarLife, camera and popup branches of the stock
-// handlers are TODO(phase3) where they sit; MEDIA, VOICE, SETUP, PHONE and
-// EJECT log once and pass the message on.
+// The key state machine routes faceplate events to the source filters.
+// VOICE, SETUP, EJECT and the remaining projection/camera paths are staged
+// for later phases.
 #include "control_logic/mode/ipcl/vipclnotifyfilter.h"
 
 #include <string.h>
 
 #include "control_logic/mode/ifilteractions.h"
+#include "control_logic/subsystem/proxy_decoders.h"
 
 namespace {
 
@@ -28,7 +28,8 @@ const uint32_t kLongPressMs = 2000;
 const int kLastKeyCode = 0x0b;
 
 const uint8_t kScrTuner = 0xf9;
-const uint8_t kScrRadioDebounce = 0xec;
+const uint8_t kScrKeyDebounce = 0xec;
+const uint8_t kScrPhoneMain = 0x63;
 const int kPageTuner = 1;
 const int kPageAppConnectMenu = 8;
 const int kPageAppNoConnection = 9;
@@ -36,6 +37,9 @@ const int kPageAppNoConnection = 9;
 const int kAudioModeTuner = 1;
 const int kAudioModeTuner2 = 2;
 const int kAudioModePhone = 9;
+const int kBtIncomingCall = 5;
+const uint8_t kScrBtActiveCall = 0x7f;
+const uint8_t kPopBtActiveCall = 0x1c;
 
 // VAppConnectProxy region modes that have an App-Connect page.
 const int kRegionMode1 = 1;
@@ -138,12 +142,45 @@ FILTER_MSG Rewrite(const FILTER_MSG& msg, uint8_t valid, uint32_t type, uint8_t 
     return out;
 }
 
+bool IsKeyRelease(int state) {
+    return state == kKeyShortRelease || state == kKeyLongRelease ||
+           state == kKeyExtendRelease || state == kKeyUltralongRelease;
+}
+
+bool AcceptDebouncedKeyState(int& last, int state) {
+    const bool accept = !IsKeyRelease(state) || last == state - 1;
+    last = state;
+    return accept;
+}
+
+// Shared phone-audio branch in 0x00043c1c and 0x00042934.
+bool PhoneAudioBlocksSourceKey(IFilterActions& act, int mode, bool release) {
+    if (mode != kAudioModePhone || act.IsBtVoiceDialActive()) return false;
+    const int first = act.GetBtCallState(0);
+    if (first == kBtIncomingCall || act.GetBtCallState(1) == kBtIncomingCall) return false;
+    if (release) {
+        const int count = act.GetBtCallCount();
+        if ((count >= 2 || (count == 1 && first > 0 && first < kBtIncomingCall)) &&
+            !act.IsScreenShown(kScrBtActiveCall)) {
+            act.ShowPopPage(kPopBtActiveCall);
+        }
+    }
+    return true;
+}
+
+void DeactivateVoiceDialForSourceKey(IFilterActions& act) {
+    if (act.IsBtVoiceDialActive()) {
+        act.DeactivateBtVoiceDial();
+        act.RemoveAudioMode(kAudioModePhone);
+    }
+}
+
 }  // namespace
 
 // 0x0004398c VIPCLNotifyFilter::VIPCLNotifyFilter
 VIPCLNotifyFilter::VIPCLNotifyFilter(IFilterActions* actions)
-    : VBaseFilter(actions), m_radio_last_state(0), m_logged_unknown_key(false),
-      m_logged_phase3_radio(false), m_logged_phase3_app(false) {
+    : VBaseFilter(actions), m_radio_last_state(0), m_phone_last_state(0), m_logged_unknown_key(false),
+      m_logged_phase3_app(false) {
     memset(m_logged_key, 0, sizeof(m_logged_key));
     const int keys[10] = {2, 1, 5, 3, 4, 0x0b, 6, 7, 8, 10};
     for (int i = 0; i < 10; ++i) {
@@ -223,16 +260,135 @@ FILTER_MSG VIPCLNotifyFilter::Phase3Key(const FILTER_MSG& msg, const char* name)
     return msg;
 }
 
+// 0x00043bd4 VIPCLNotifyFilter::IsMediaChannelUsable
+// Name is ours: available in the mask and without a device error.
+bool VIPCLNotifyFilter::IsMediaChannelUsable(uint8_t channel, uint8_t mask) const {
+    if (channel == 0) return false;
+    if (!m_actions->IsMediaChannelAvailable(channel, mask)) return false;
+    return !m_actions->MediaChannelHasError(channel);
+}
+
+// 0x00043b50 VIPCLNotifyFilter::NextUsableMediaChannel
+// Name is ours: the next media channel after channel (0 when the cycle
+// comes back to it); region 2 takes it even with an error.
+uint8_t VIPCLNotifyFilter::NextUsableMediaChannel(uint8_t channel, uint8_t mask) const {
+    if (channel == 0) return 0;
+    uint8_t candidate = channel;
+    for (int tries = 5; tries > 0; --tries) {
+        candidate = m_actions->GetNextMediaChannel(candidate, mask);
+        if (candidate == 0 || candidate == channel) return 0;
+        if (m_actions->GetRegionMode() == kRegionMode2) return candidate;
+        if (!m_actions->MediaChannelHasError(candidate)) return candidate;
+    }
+    return 0;
+}
+
 // 0x00043c1c VIPCLNotifyFilter::HandleLPCLHardKeyMedia
-// TODO(phase3): media source switching.
+// MEDIA released: back to the media page when another screen is up, else
+// the next usable source (or the last one / the first one from a non-media
+// source, No-Media when there is none) as {2, code} for VAudioCmdFilter.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyMedia(const FILTER_MSG& msg) {
-    return Phase3Key(msg, "HandleLPCLHardKeyMedia");
+    if (m_actions == 0) return msg;
+    // TODO(phase3d): stock first restarts the source timer (VControlTask
+    // 0x00030728, 1000 ms; HMISourceTimeSlot is not ported).
+    const int state = msg.para[3];
+    const int mode = m_actions->GetAudioMode();
+    const uint8_t prev = static_cast<uint8_t>(m_actions->GetPrevAudioMode());
+    const uint8_t mask = static_cast<uint8_t>(m_actions->GetMediaDeviceFlags() | (m_actions->GetAuxMode() << 4) |
+                                              (m_actions->GetBtA2dpConnectState() << 5));
+    m_actions->SetMountPopupDevice(0);
+    if (m_actions->IsBrowsePlayModeTimerActive()) return msg;
+    const bool any_release = IsKeyRelease(state);
+    // TODO(phase3g): the popup-consume branch (0x00050b88, VMediaProxy
+    // +0xe3c, 0x002018e4).
+    const bool media_mode = mode >= kMediaChannelCd && mode <= kMediaChannelBt;  // 0x000d7120
+    if (!m_actions->IsHMIOn() && !m_actions->IsTempProtect() && any_release) {
+        if (media_mode && m_actions->GetCurrentScreen() == 0x52) {
+            m_actions->UpdateBacklight();
+            return msg;
+        }
+        m_actions->SetKeyWakeFlag();
+    }
+    if (PhoneAudioBlocksSourceKey(*m_actions, mode, any_release)) return msg;
+    if (!any_release) return msg;
+    const int carplay = m_actions->GetCarPlayState();
+    if ((carplay == 3 || carplay == 5) && mode == 0x0c) {
+        m_actions->ShowPopPage(kPopBtActiveCall);
+        return msg;
+    }
+    DeactivateVoiceDialForSourceKey(*m_actions);
+    if (media_mode || mode == kMediaChannelNone) {
+        const int screen = m_actions->GetCurrentScreen();
+        if (screen != 0x52 && screen != 0xff) {
+            const bool media_below = m_actions->GetBaseScreen() == 0x52;
+            if (!media_below || m_actions->IsScreenCovered(0x52)) {
+                // TODO(phase3d): when 0x52 is covered stock also closes the
+                // screens above it (0x003ae7f0) before InsertPage.
+                m_actions->InsertPage(2);
+                // TODO(phase3j): camera close (0x0004bdb4 / 0x0004c8b0).
+                return msg;
+            }
+        }
+    }
+    // TODO(phase3d): region 2 also falls back from No-Media to the
+    // VAudioProxy +0x4c channel when its device has an error.
+    const int region = m_actions->GetRegionMode();
+    uint8_t channel = 0;
+    if (!media_mode) {
+        // Outside region 2 (and from No-Media in region 2) the last media
+        // source when usable, else the first usable one.
+        const bool try_prev = region != kRegionMode2 || mode != kMediaChannelNone;
+        const bool try_first = region != kRegionMode2 || mode == kMediaChannelNone;
+        if (try_prev && IsMediaChannelUsable(prev, mask)) {
+            channel = prev;
+        } else if (try_first) {
+            const uint8_t first = m_actions->GetFirstMediaChannel(mask);
+            channel = IsMediaChannelUsable(first, mask) ? first : NextUsableMediaChannel(first, mask);
+        }
+        if (channel == 0) {
+            m_actions->InsertPage(2);
+            channel = kMediaChannelNone;
+        }
+    } else {
+        channel = NextUsableMediaChannel(static_cast<uint8_t>(mode), mask);
+        if (channel == 0) return msg;
+    }
+    // Table 0x003ee968: audio channel -> VAudioCmdFilter source code.
+    static const uint8_t kSourceCode[7][2] = {{3, 3}, {7, 5}, {5, 4}, {6, 6}, {4, 0x0c}, {8, 0x0b}, {0x10, 0x11}};
+    FILTER_MSG out = msg;
+    out.para[1] = 0;
+    for (int i = 0; i < 7; ++i) {
+        if (kSourceCode[i][0] == channel) {
+            out.para[1] = kSourceCode[i][1];
+            // TODO(phase3j): camera close (0x0004bdb4 / 0x0004c8b0).
+            break;
+        }
+    }
+    out.para[0] = 2;
+    out.type = 2;
+    out.valid = kFilterCmd;
+    return out;
 }
 
 // 0x00042570 VIPCLNotifyFilter::HandleLPCLHardKeyPhone
-// TODO(phase3): phone page / call handling.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyPhone(const FILTER_MSG& msg) {
-    return Phase3Key(msg, "HandleLPCLHardKeyPhone");
+    const uint8_t state = msg.para[3];
+    IFilterActions& act = *m_actions;
+    if (act.IsScreenShown(0x4f) && act.IsBrowsePlayModeTimerActive()) return msg;
+    if ((act.IsScreenInStack(kScrKeyDebounce) || act.GetCurrentScreen() == kScrKeyDebounce) &&
+        !AcceptDebouncedKeyState(m_phone_last_state, state)) {
+        return msg;
+    }
+    if (!IsKeyRelease(state)) return msg;
+    if (!act.IsHMIOn() && !act.IsTempProtect()) {
+        if (act.GetCurrentScreen() == kScrPhoneMain) {
+            act.UpdateBacklight();
+            return msg;
+        }
+        act.SetKeyWakeFlag();
+    }
+    act.HandlePhoneKey();
+    return msg;
 }
 
 // 0x00041470 VIPCLNotifyFilter::HandleLPCLHardKeyVoice
@@ -254,7 +410,6 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyEject(const FILTER_MSG& msg) {
 }
 
 // 0x00041b74 VIPCLNotifyFilter::HandleLPCLHardKeyTune
-// TODO(phase3): with popup 0x4f shown stock calls 0x0010f8c0.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyTune(const FILTER_MSG& msg) {
     FilterLog(kFile, "HandleLPCLHardKeyTune", 0x69f,
               " ==== HMI ==== INFO: VIPCLNotifyFilter::HandleLPCLHardKeyTune========msg.para[2]=%d,msg.para[3]=%d",
@@ -263,7 +418,6 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyTune(const FILTER_MSG& msg) {
 }
 
 // 0x00041ab8 VIPCLNotifyFilter::HandleLPCLHardKeyTuneUp
-// TODO(phase3): with popup 0x4f shown stock calls 0x0010f8c0.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyTuneUp(const FILTER_MSG& msg) {
     FilterLog(kFile, "HandleLPCLHardKeyTuneUp", 0x6ee, " ==== HMI ==== INFO: VIPCLNotifyFilter HandleLPCLHardKeyTuneUp:%d",
               msg.para[3]);
@@ -272,12 +426,11 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyTuneUp(const FILTER_MSG& msg) {
 
 // 0x00041990 VIPCLNotifyFilter::HandleLPCLHardKeyTuneDown
 // Short release in tuner mode asks the AMFM command filter for {0x0c, 7}.
-// TODO(phase3g): with popup 0x4f shown stock asks 0x0010f8c0 first, which may
-// swallow the key (popups plan).
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyTuneDown(const FILTER_MSG& msg) {
     const int mode = m_actions->GetAudioMode();
     FilterLog(kFile, "HandleLPCLHardKeyTuneDown", 0x732, " ==== HMI ==== INFO: VIPCLNotifyFilter HandleLPCLHardKeyTuneDown:%d",
               msg.para[3]);
+    if (m_actions->IsBrowsePlayModeTimerActive()) return msg;
     if (msg.para[3] == kKeyShortRelease && (mode == kAudioModeTuner || mode == kAudioModeTuner2)) {
         return Rewrite(msg, kFilterCmd, 2, 0x0c, 7);
     }
@@ -291,22 +444,9 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
 
     // While screen 0xec is up, a release only counts after its own press
     // event (3/5/7/9 -> 4/6/8/10); stock keeps the last state in a global.
-    if (act->IsScreenInStack(kScrRadioDebounce) || act->GetCurrentScreen() == kScrRadioDebounce) {
-        const int last = m_radio_last_state;
-        bool accept;
-        if (s == kKeyShortRelease) {
-            accept = last == 3;
-        } else if (s == kKeyLongRelease) {
-            accept = last == 5;
-        } else if (s == kKeyExtendRelease) {
-            accept = last == 7;
-        } else {
-            accept = s != kKeyUltralongRelease || last == 9;
-        }
-        m_radio_last_state = s;
-        if (!accept) {
-            return msg;
-        }
+    if ((act->IsScreenInStack(kScrKeyDebounce) || act->GetCurrentScreen() == kScrKeyDebounce) &&
+        !AcceptDebouncedKeyState(m_radio_last_state, s)) {
+        return msg;
     }
 
     // TODO(phase3): stock restarts the source timer (0x00030728, 1000 ms).
@@ -315,7 +455,7 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
     const int tuner_state = act->GetTunerState();
     FilterLog(kFile, "HandleLPCLHardKeyRadio", 0x2d6, " ==== HMI ==== INFO: VIPCLNotifyFilter::HandleLPCLHardKeyRadio audio_mode=%d",
               mode);
-    // TODO(phase3): with popup 0x4f shown, 0x0010f8c0 may swallow the key.
+    if (act->IsBrowsePlayModeTimerActive()) return msg;
 
     bool act_release = false;
     if (!act->IsHMIOn()) {
@@ -341,18 +481,16 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
         act_release = s == kKeyShortRelease || s == kKeyLongRelease;
     }
 
-    if (mode == kAudioModePhone) {
-        // TODO(phase3): phone audio: call popup 0x1c unless page 0x7f is up.
-        if (!m_logged_phase3_radio) {
-            m_logged_phase3_radio = true;
-            FilterLog(kFile, "HandleLPCLHardKeyRadio", 0x2d6, " ==== HMI ==== WARN: RADIO during phone audio is phase 3 (logged once)");
+    const bool any_release = act_release || s == kKeyExtendRelease || s == kKeyUltralongRelease;
+    if (PhoneAudioBlocksSourceKey(*act, mode, any_release)) return msg;
+    act->SetMountPopupDevice(0);
+    if (any_release) {
+        const int carplay = act->GetCarPlayState();
+        if ((carplay == 3 || carplay == 5) && mode == 0x0c) {
+            act->ShowPopPage(kPopBtActiveCall);
+            return msg;
         }
-        return msg;
-    }
-
-    // TODO(phase3): stock first calls VMediaProxy 0x000d8814(0), checks the
-    // CarPlay state (0x0032d4f0, popup 0x1c) and BT (0x000c54ec).
-    if (act_release || s == kKeyExtendRelease || s == kKeyUltralongRelease) {
+        DeactivateVoiceDialForSourceKey(*act);
         if (tuner_state == 6 || tuner_state == 8) {
             if (act->GetCurrentScreen() != kScrTuner) {
                 act->InsertPage(kPageTuner);
@@ -394,8 +532,7 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
         }
         return msg;
     }
-    // TODO(phase3c): with a BT device (VBTProxy 0x000c54ec) stock first
-    // calls 0x000c21e8 and VAudioProxy 0x000484f0(9).
+    if (s == kKeyUltralongPressEvent) DeactivateVoiceDialForSourceKey(*act);
     // Stock's gate: tuner audio (mode 1 / 2) and VDisplayProxy (0x00052174)
     // current display page 0x00050590 == 1.
     if (s == kKeyUltralongPressEvent && (mode == kAudioModeTuner || mode == kAudioModeTuner2) &&
@@ -415,8 +552,8 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyApp(const FILTER_MSG& msg) {
     IFilterActions* act = m_actions;
     const int s = msg.para[3];
-    // TODO(phase3): with popup 0x4f shown, 0x0010f8c0 may swallow the key;
-    // stock also calls VMediaProxy 0x000d8814(0) first.
+    if (act->IsBrowsePlayModeTimerActive()) return msg;
+    act->SetMountPopupDevice(0);
 
     bool act_release;
     if (!act->IsHMIOn() && !act->IsTempProtect()) {

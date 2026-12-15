@@ -40,6 +40,8 @@ const uint8_t kPaOutDevSts = 0x04;
 const uint8_t kPaOutVrmInfo = 0x06;
 const uint8_t kPaOutTimeDisplay = 0x09;
 const uint8_t kPaOutRvcCoded = 0x0d;
+const uint8_t kPaOutDiscStatus = 0x0f;  // name is ours
+const uint8_t kPaOutBtCoding = 0x12;    // name is ours
 const uint8_t kWakeStateNotify = 200;
 
 const uint8_t kPwrStateRun = 3;
@@ -78,6 +80,9 @@ VPowerProxy::VPowerProxy()
       m_grp0d_0(2),
       m_grp0d_1(0),
       m_aux_mode(0),
+      m_key_wake(0),
+      m_disc_status(0),
+      m_sd_slot_status(0),
       m_running_init(0),
       m_audio_mode(0),
       m_acc_status(0),
@@ -92,9 +97,13 @@ VPowerProxy::VPowerProxy()
       m_remote_wake(0),
       m_phone_wake(0),
       m_ign_mode_c(0),
+      m_bt_coding(1),
       m_recover_page(kNoRecoverPage),
+      m_ecall_mute(0),
       m_first_wake_reason(0xff),
-      m_wake_reason(0) {
+      m_wake_reason(0),
+      m_handover_time(0),
+      m_saved_handover_ticks(0) {
     m_time_flags[0] = m_time_flags[1] = m_time_flags[2] = 0;
 }
 
@@ -215,9 +224,35 @@ void VPowerProxy::RecoverSetupMainPage() {
     display->InsertPage(main_page);
 }
 
+// 0x000575fc VPowerProxy::GetIgnitionStatus
+uint8_t VPowerProxy::GetIgnitionStatus() const {
+    return m_ignition_status;
+}
+
+// 0x00056524 VPowerProxy::SendActiveCallHandoverAck
+void VPowerProxy::SendActiveCallHandoverAck() {
+    const uint8_t msg[5] = {0x8f, 0x2e, 0x01, 0x00, 0x01};
+    SendVmfMsg(msg, sizeof(msg));
+}
+
+// 0x0005b4bc VPowerProxy::SetSavedHandoverTicks
+void VPowerProxy::SetSavedHandoverTicks(uint32_t ticks) {
+    m_saved_handover_ticks = ticks;
+}
+
 // 0x0005a0a0 VPowerProxy::GetPlatformType
 uint8_t VPowerProxy::GetPlatformType() const {
     return m_platform_type;
+}
+
+// Stock 0x0005a0a8 (no decompile export).
+bool VPowerProxy::IsAccOn() const {
+    return m_acc_status != 0;
+}
+
+// Stock 0x0005a3a4 (no decompile export).
+uint8_t VPowerProxy::GetBtCodingFlags() const {
+    return m_bt_coding;
 }
 
 // 0x0005a0b8 VPowerProxy::IsHMIOn
@@ -270,10 +305,27 @@ uint8_t VPowerProxy::GetPhoneWakeFlag() const {
     return m_phone_wake;
 }
 
+// 0x00057604 VPowerProxy::onSendBTTelStatusToVIP
+void VPowerProxy::SendBtTelephoneStatus(uint8_t state) {
+    const uint8_t msg[] = {0x8f, 0x27, 0, 2, 8, state};
+    SendVmfMsg(msg, sizeof(msg));
+}
+
+// 0x0005b8a0 VPowerProxy::GetECallMuteStatus
+bool VPowerProxy::GetECallMuteStatus() const {
+    return __sync_fetch_and_add(&m_ecall_mute, 0) == 1;
+}
+
+
 // 0x0005a850 VPowerProxy::GetRemoteWakeFlag
 // Name is ours.
 uint8_t VPowerProxy::GetRemoteWakeFlag() const {
     return m_remote_wake;
+}
+
+// 0x0005a858 VPowerProxy::SetBtCallInterrupt
+void VPowerProxy::SetBtCallInterrupt(bool active) {
+    m_remote_wake = active;
 }
 
 // 0x0005b9cc VPowerProxy::GetTempProtect
@@ -407,6 +459,7 @@ void VPowerProxy::RecieveVmfMsg(uint8_t grp, uint8_t sub, const uint8_t* data, u
                     const bool row_lowline =
                         VAppConnectProxy::Instance()->GetRegionMode() == 2 && m_platform_type == 2;
                     m_aux_mode = row_lowline ? 0 : static_cast<uint8_t>((data[1] & 0x0c) >> 2);
+                    m_sd_slot_status = static_cast<uint8_t>((data[1] & 0x30) >> 4);
                 }
             }
         } else if (sub == kPaOutVrmInfo && len >= 3) {
@@ -430,6 +483,17 @@ void VPowerProxy::RecieveVmfMsg(uint8_t grp, uint8_t sub, const uint8_t* data, u
             m_time_flags[2] = data[2];
         } else if (sub == kPaOutRvcCoded && len >= 2) {
             m_rvc_coded = data[1] == 1;
+        } else if (sub == kPaOutDiscStatus && len >= 1) {
+            m_disc_status = data[0] != 0 ? 1 : 0;
+        } else if (sub == kPaOutBtCoding && len >= 1) {
+            // Platform 2 takes the coding byte; platform 1 only with an
+            // App-Connect region of 1 or 2; every other platform reads coded.
+            const int region = m_platform_type == 1 ? VAppConnectProxy::Instance()->GetRegionMode() : 0;
+            if (m_platform_type == 2 || (m_platform_type == 1 && (region == 1 || region == 2))) {
+                m_bt_coding = data[0];
+            } else {
+                m_bt_coding = 1;
+            }
         }
         // TODO(phase3): temperature (7), voltage (8), net info (0x10), ...
     } else if (grp == kGrpPower0d) {
@@ -463,6 +527,8 @@ void VPowerProxy::RecieveVmfMsg(uint8_t grp, uint8_t sub, const uint8_t* data, u
                     // Tell the VIP that HMI is running (0x8f:0x27 item 6);
                     // RH850 resets the headunit ~15 s later if this is missed.
                     VAudioProxy::Instance()->OnSendHMIRunningStatusToVIP();
+                    VPSSProxy::Instance()->OnSendPSSReadDiagcodingRequest();
+                    VPSSProxy::Instance()->OnSendPSSSendMediaSubfolderincRequest();
                     // The VIP's 0x81 answer re-runs the start-up handshake
                     // (VControlTask 0x00034630 -> GetPwrCurStateToPowerAgent),
                     // and its RUN reply sets hmi_run again. Without it a
@@ -479,6 +545,9 @@ void VPowerProxy::RecieveVmfMsg(uint8_t grp, uint8_t sub, const uint8_t* data, u
             VDisplayProxy::Instance()->UpdateBacklight();
         } else if (sub == 0xd9) {
             SendHeartbeatToPowerAgent(1, 0);
+        } else if (sub == 1 && len >= 5) {
+            m_handover_time = static_cast<uint32_t>(data[1]) | (static_cast<uint32_t>(data[2]) << 8) |
+                              (static_cast<uint32_t>(data[3]) << 16) | (static_cast<uint32_t>(data[4]) << 24);
         }
         // TODO(phase3): sub 1 (clock), 2, 3, 4 (system time).
     } else if (grp == kGrpVipHmi) {
@@ -491,8 +560,22 @@ void VPowerProxy::RecieveVmfMsg(uint8_t grp, uint8_t sub, const uint8_t* data, u
                 const bool row_lowline = VAppConnectProxy::Instance()->GetRegionMode() == 2 && m_platform_type == 2;
                 m_aux_mode = (!row_lowline && data[1] == 1) ? 1 : 0;
                 POWER_LOG("RecieveVmfMsg", 0x8bf, " ==== HMI ==== INFO: MSG_VIPHMI_APHMI_AUX_STATE =%d", data[1]);
+            } else if (data[0] == 0x90 && m_platform_type == 1 &&
+                       VAppConnectProxy::Instance()->GetRegionMode() == 2) {
+                if (__sync_lock_test_and_set(&m_ecall_mute, data[1]) != data[1]) {
+                    VDisplayProxy* display = VDisplayProxy::Instance();
+                    if (data[1] == 1) {
+                        display->ForceClosePage(0x49);
+                        display->ForceClosePage(0x4a);
+                        display->ForceClosePage(0x4b);
+                        display->ForceClosePage(0x4c);
+                        display->ShowPopPage(0xa4);
+                    } else {
+                        display->ForceClosePage(0xa4);
+                    }
+                }
             }
-            // TODO(phase3): 0x83 / 0x8c steering-wheel keys, 0x84..0x90.
+            // TODO(phase3): 0x83 / 0x8c steering-wheel keys, 0x84..0x8f.
         }
     } else {
         return;  // stock: other groups are not forwarded

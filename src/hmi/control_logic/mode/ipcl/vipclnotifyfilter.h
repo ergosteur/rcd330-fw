@@ -40,12 +40,15 @@ protected:
 private:
     // Review focus 5: a phase-3 key logs once and is passed on unchanged.
     FILTER_MSG Phase3Key(const FILTER_MSG& msg, const char* name);
+    // MEDIA key source helpers (0x00043bd4 / 0x00043b50).
+    bool IsMediaChannelUsable(uint8_t channel, uint8_t mask) const;
+    uint8_t NextUsableMediaChannel(uint8_t channel, uint8_t mask) const;
 
     VHMIKey m_keys;                     // +0x10 (heap object in stock)
     int m_radio_last_state;             // stock global 0x009704f4
+    int m_phone_last_state;             // stock global 0x009704f0
     bool m_logged_key[kKeyCodeCount];   // ours: phase-3 log-once per key
     bool m_logged_unknown_key;          // ours
-    bool m_logged_phase3_radio;         // ours
     bool m_logged_phase3_app;           // ours
 };
 

@@ -126,6 +126,61 @@ class TestPlan1TarRunner(unittest.TestCase):
         hdr = zimg.read_bytes()[:0x30]
         self.assertEqual(hdr[0x24:0x28], b"\x18\x28\x6f\x01")
 
+    def test_factory_base_imports_media_files_and_preserves_firmware_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = pathlib.Path(tmp).resolve()
+            (checkout / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
+            codec_path = pathlib.Path("usr/lib/lib_WMV789_dec_arm11_elinux.so.0.1.3")
+            mp3_path = pathlib.Path("usr/lib/lib_mp3_enc_arm12_elinux.so.2")
+            scanner_path = pathlib.Path("usr/libexec/gstreamer-0.10/gst-plugin-scanner")
+            firmware = checkout / "firmware"
+            (firmware / codec_path.parent).mkdir(parents=True)
+            (firmware / "opt").mkdir()
+            (firmware / "opt/launch.sh").write_text("#!/bin/sh\n")
+            (firmware / "kernelImage").write_bytes(b"synthetic kernel")
+            (firmware / mp3_path).write_bytes(b"codec from firmware")
+            fw_tar = checkout / "original-fw/test.tar"
+            fw_tar.parent.mkdir()
+            with tarfile.open(fw_tar, "w") as archive:
+                for entry in firmware.iterdir():
+                    archive.add(entry, arcname=entry.name)
+            build = [
+                str(checkout / "tools/build_rootfs.sh"), "--fw", str(fw_tar),
+            ]
+            subprocess.run(build, check=True, capture_output=True)
+
+            donor = checkout / "original-fw/guest-codecs"
+            (donor / codec_path.parent).mkdir(parents=True)
+            (donor / "wmv.so").write_bytes(b"local WMV payload")
+            (donor / codec_path).symlink_to("../../wmv.so")
+            (donor / mp3_path).write_bytes(b"local MP3 payload")
+            scanner = checkout / "extracted-fw/rcd360_pro2_skoda/rootfs" / scanner_path
+            scanner.parent.mkdir(parents=True)
+            scanner.write_bytes(b"scanner from RCD 360")
+            scanner.chmod(0o644)
+            subprocess.run(build + ["--profile-env", "TEST=1"], check=True, capture_output=True)
+
+            base = checkout / "build/factory_base_stage"
+            stage = checkout / "build/cache/test/stage"
+            self.assertFalse((base / codec_path).is_symlink())
+            self.assertTrue((base / codec_path).is_file())
+            self.assertEqual((base / codec_path).read_bytes(), b"local WMV payload")
+            self.assertEqual((base / mp3_path).read_bytes(), b"local MP3 payload")
+            self.assertEqual((stage / codec_path).read_bytes(), b"local WMV payload")
+            self.assertEqual((stage / mp3_path).read_bytes(), b"codec from firmware")
+            self.assertTrue((base / scanner_path).is_file())
+            self.assertEqual((base / scanner_path).read_bytes(), b"scanner from RCD 360")
+            self.assertEqual((stage / scanner_path).read_bytes(), b"scanner from RCD 360")
+            self.assertEqual((stage / scanner_path).stat().st_mode & 0o777, 0o755)
+
+            (donor / codec_path).unlink()
+            scanner.unlink()
+            subprocess.run(build + ["--profile-env", "TEST=1"], check=True, capture_output=True)
+            self.assertFalse((base / codec_path).exists())
+            self.assertFalse((stage / codec_path).exists())
+            self.assertFalse((base / scanner_path).exists())
+            self.assertFalse((stage / scanner_path).exists())
+
     def test_run_rcd330_dry_run_switches_firmware_and_checks_staleness(self):
         run_sh = (ROOT / "tools/run_rcd330.sh").read_text()
         shims_sh = (ROOT / "tools/build_shims.sh").read_text()

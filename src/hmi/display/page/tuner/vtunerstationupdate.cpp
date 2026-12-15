@@ -4,6 +4,7 @@
 #include "control_logic/subsystem/amfm/vamfmproxy.h"
 #include "control_logic/subsystem/appconnect/vappconnectproxy.h"
 #include "control_logic/subsystem/audio/vaudioproxy.h"
+#include "control_logic/subsystem/bt/vbtproxy.h"
 #include "control_logic/subsystem/display/vdisplayproxy.h"
 #include "control_logic/subsystem/power/vpowerproxy.h"
 #include "display/base/controlcreator.h"
@@ -187,7 +188,7 @@ unsigned VTunerStationUpdatePage::IgdtKeyHandler(const IgdtKeyEvent* ev) {
         VTunerStationUpdatePage* page =
             dynamic_cast<VTunerStationUpdatePage*>(VPageManager::Instance()->FindPage(kScreen));
         if (page && (state == 4 || state == 6 || state == 8 || state == 10)) {
-            // TODO(phase3b): stock gates on media-available (0x002018e4 == 0).
+            // TODO(phase3g): honor the popup-consumed MEDIA flag (0x002018e4).
             page->SetCancelOnStop(1);
         }
     } else if (key == kKeySetup) {
@@ -196,9 +197,13 @@ unsigned VTunerStationUpdatePage::IgdtKeyHandler(const IgdtKeyEvent* ev) {
         if (page) page->SetCancelOnStop(1);
         return 0;
     } else if (key == kKeyPhone) {
-        // TODO(phase3c): stock checks BT phone availability (0x000c89f8); when
-        // available sets m_cancel_on_stop = 1, else cancels immediately.
-        VAMFMProxy::Instance()->OnAutoStoreCancelOpera();
+        if (VBTProxy::Instance()->IsPhoneFunctionAvailable()) {
+            VTunerStationUpdatePage* page =
+                dynamic_cast<VTunerStationUpdatePage*>(VPageManager::Instance()->FindPage(kScreen));
+            if (page) page->SetCancelOnStop(1);
+        } else {
+            VAMFMProxy::Instance()->OnAutoStoreCancelOpera();
+        }
     } else if (key == kKeyVoice) {
         if (VPowerProxy::Instance()->GetPlatformType() == 2) {
             VTunerStationUpdatePage* page =

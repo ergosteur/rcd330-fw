@@ -3,10 +3,15 @@
 
 #include <QtCore/QMetaType>
 
+#include <stdio.h>
+#include <string.h>
 #include <sys/types.h>
 
 #include "control_logic/subsystem/audio/vaudioproxy.h"
+#include "control_logic/subsystem/bap/vbapproxy.h"
+#include "control_logic/subsystem/bt/vbtproxy.h"
 #include "control_logic/subsystem/display/vdisplayproxy.h"
+#include "control_logic/subsystem/power/vpowerproxy.h"
 #include "display/controls/controlbase/igdtbuttonbase.h"
 #include "display/controls/controlbase/vcursorlogic.h"
 #include "display/controls/controlparts/vmainpagestatusline.h"
@@ -26,8 +31,10 @@ const uint32_t kBranchMute = 0x1000000;
 const uint32_t kBranchBapSensor = 0x1000004;  // BAP sensor / phone link icon
 const uint32_t kBranchTemperature = 0x1000005;
 const uint32_t kBranchBtConnected = 0x1000001;
-const uint32_t kBranchBtSignal = 0x1000002;
-const uint32_t kBranchBtBattery = 0x1000003;
+const uint32_t kBranchBtBattery = 0x1000002;
+const uint32_t kBranchBtSignal = 0x1000003;
+const uint32_t kStateBtBattery = 0x3000000;
+const uint32_t kStateBtSignal = 0x3000001;
 
 // Ticks (VDisplayTask 20 ms timer, UpdateHeadline) between clock refreshes.
 const uint8_t kHeadlineReload = 0x14;
@@ -39,10 +46,57 @@ uint8_t g_headlineTicks = 0;        // 0x00a0f58b
 // ported, so they stay false.
 bool g_rawTouchBlock[5] = {false, false, false, false, false};
 bool g_headlineFirstTime = true;    // 0x0096c89e
-// Every third UpdateHeadlineDisplay re-reads the mute status.
-const uint8_t kHeadlineMuteReload = 3;
-uint8_t g_headlineMuteTicks = kHeadlineMuteReload;  // 0x0096c8a4
+// Every third UpdateHeadlineDisplay re-reads the mute and Bluetooth status.
+const uint8_t kHeadlineStatusReload = 3;
+uint8_t g_headlineStatusTicks = kHeadlineStatusReload;  // 0x0096c8a4
 uint8_t g_headlineMute = 0;         // 0x00a0f57c
+
+struct HeadlineBluetooth {
+    bool connected;
+    uint8_t battery;
+    uint8_t signal;
+    bool calling;
+};
+
+HeadlineBluetooth g_headlineBluetooth = {false, 0, 0, false};
+
+// Part of 0x0002ad60, using the cached HFP connection and radio power.
+bool ReadHeadlineBluetooth() {
+    const BtState bt = VBTProxy::Instance()->GetState();
+    const HeadlineBluetooth status = {
+        bt.powered && bt.Connected(kBtProfileHfp), bt.battery, bt.signal,
+        bt.calls[0].state == 1 || bt.calls[0].state == 2 || bt.calls[1].state == 1 || bt.calls[1].state == 2
+    };
+    const bool changed = status.connected != g_headlineBluetooth.connected ||
+                         status.battery != g_headlineBluetooth.battery || status.signal != g_headlineBluetooth.signal ||
+                         status.calling != g_headlineBluetooth.calling;
+    g_headlineBluetooth = status;
+    return changed;
+}
+
+// Part of 0x0002ad60. Battery levels use the stock table at 0x0044ebfc.
+void RefreshHeadlineBluetooth() {
+    const HeadlineBluetooth& bt = g_headlineBluetooth;
+    hmi_wrapper_igdt_set_branch(kBranchBtConnected, bt.connected ? 0 : 1);
+    if (!bt.connected) {
+        hmi_wrapper_igdt_set_branch(kBranchBtBattery, 4);
+        hmi_wrapper_igdt_set_branch(kBranchBtSignal, 1);
+        return;
+    }
+    const uint16_t battery_states[] = {0, 1, 2, 3, 4, 4};
+    const uint16_t battery = bt.battery < 6 ? battery_states[bt.battery] : 5;
+    if (bt.calling && battery != 0) {
+        hmi_wrapper_igdt_set_branch(kBranchBtBattery, 1);
+    } else if (battery < 5) {
+        hmi_wrapper_igdt_set_branch(kBranchBtBattery, 0);
+        hmi_wrapper_igdt_set_state(kStateBtBattery, battery);
+    } else {
+        hmi_wrapper_igdt_set_branch(kBranchBtBattery, 4);
+    }
+    // TODO(phase3): missed-call and unread-SMS indicators, and signal suppression (+0xbf5e == 0x100).
+    hmi_wrapper_igdt_set_branch(kBranchBtSignal, 0);
+    hmi_wrapper_igdt_set_state(kStateBtSignal, bt.signal < 6 ? bt.signal + 1 : 0);
+}
 
 // Part of 0x0002ad60: the mute icon, shown while the mute status is 0.
 // Audio mode 9 leaves it alone. Name is ours. The first-call copy and the
@@ -62,6 +116,33 @@ void LogNull(const char* what, const char* func, int line) {
     log_simple("ERROR", " ==== HMI ==== ERROR: The pointer: %s == NULL !! (%s ->: %d)", what, func, line);
     printlog(3, "ERROR", kFile, func, line, " ==== HMI ==== ERROR: The pointer: %s == NULL !! (%s ->: %d)", what, func,
              line);
+}
+
+// Body of 0x0002ad60 (UpdateHeadlineDisplay): the outside temperature in
+// status text 8 off platform 2, from the raw VIP byte (C + 50) * 2 as
+// "%.1f" plus U+2103 (C) or U+2109 (F), with tabular digits.
+// TODO(phase3f): platform 2 shows BAP sensor icons (branch 0x1000005 1..3)
+// and the BAP temperature (+0x59e, 0x000b6cc8) instead.
+void RefreshHeadlineTemperature() {
+    hmi_wrapper_igdt_set_branch(kBranchTemperature, 0);
+    VPowerProxy* power = VPowerProxy::Instance();
+    if (power->GetPlatformType() == 2) return;
+    const BapExtTemp& env = VBAPProxy::Instance()->GetEnvStatus();
+    if (env.invalid || power->GetIgnitionStatus() == 0) {
+        hmi_wrapper_igdt_set_text_qstring(8, QString());
+        return;
+    }
+    float value = static_cast<float>(env.temp_half_c * 0.5);
+    if (env.unit_f) value = value * 9.0f / 5.0f + 32.0f;
+    char text[16];
+    snprintf(text, sizeof(text), "%.1f", static_cast<double>(value));
+    IgdtWchar wtext[8];
+    size_t n = strlen(text);
+    if (n > 6) n = 6;
+    for (size_t i = 0; i < n; ++i) wtext[i] = static_cast<unsigned char>(text[i]);
+    wtext[n] = env.unit_f ? 0x2109 : 0x2103;
+    wtext[n + 1] = 0;
+    hmi_wrapper_igdt_set_text_tabular(8, wtext);
 }
 
 } // namespace
@@ -158,11 +239,6 @@ bool VBasePage::DispatchIgdtTouch(uint32_t tag, const IgdtTouchEvent& ev) {
     return ComplexControl::IgdtTouchScreenHandler(tag, &copy);
 }
 
-// Reduced port: stock also drives the BAP sensor / phone-link icon
-// (BAP 0x000b691c, phone 0x001fcea4), the outside temperature (platform 2
-// only) and the BT signal / battery icons (VBTProxy 0x000c2c00..). Phase 2
-// has none of those proxies, so the status line shows the stock values for
-// "no BAP, no phone, no BT". The mute icon is ported.
 // 0x0002ad60 VBasePage::UpdateHeadlineDisplay
 void VBasePage::UpdateHeadlineDisplay() {
     if (!m_statusline) {
@@ -174,36 +250,28 @@ void VBasePage::UpdateHeadlineDisplay() {
     hmi_wrapper_igdt_set_branch(kBranchBapSensor, 0);
     VAudioProxy* audio = VAudioProxy::Instance();
     if (g_headlineFirstTime) {
-        // TODO(phase3c): the BT state cache (VBTProxy 0x000c2c00..0x000c32d0).
         g_headlineMute = audio->GetMuteStatus();
+        ReadHeadlineBluetooth();
         RefreshHeadlineMute();
     }
     bool changed = false;
-    if (--g_headlineMuteTicks == 0) {
-        g_headlineMuteTicks = kHeadlineMuteReload;
+    if (--g_headlineStatusTicks == 0) {
+        g_headlineStatusTicks = kHeadlineStatusReload;
         const uint8_t mute = audio->GetMuteStatus();
-        if (mute != g_headlineMute) {
-            g_headlineMute = mute;
-            changed = true;
-        }
-        // TODO(phase3c): the BT connection / signal / battery / call state
-        // (VBTProxy 0x000c2c00..0x000c32d0, 0x000c23c8) also mark a change.
+        const bool bt_changed = ReadHeadlineBluetooth();
+        changed = bt_changed || mute != g_headlineMute;
+        g_headlineMute = mute;
     }
     if (g_headlineTicks == 0) {
         g_headlineTicks = kHeadlineReload;
-        // TODO(phase3f): the BAP outside temperature in text 8 (getters
-        // BAP 0x000b6cc8 / 0x000b6d18, VPowerProxy +0x66 on platform 1).
-        hmi_wrapper_igdt_set_branch(kBranchTemperature, 0);
+        RefreshHeadlineTemperature();
         m_statusline->setTitleBarTime();
     }
     --g_headlineTicks;
     if (!changed && !g_headlineFirstTime) return;
     g_headlineFirstTime = false;
     RefreshHeadlineMute();
-    // No BT phone connected (VBTProxy 0x000c2c00 / 0x000c32d0 == 0).
-    hmi_wrapper_igdt_set_branch(kBranchBtConnected, 1);
-    hmi_wrapper_igdt_set_branch(kBranchBtSignal, 4);
-    hmi_wrapper_igdt_set_branch(kBranchBtBattery, 1);
+    RefreshHeadlineBluetooth();
 }
 
 namespace {
