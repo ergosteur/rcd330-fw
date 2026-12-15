@@ -17,11 +17,22 @@ struct DISPLAY_MSG {
     uint8_t data[0xffe];   // +0x0a: VMF payload
 };
 
-enum { kDisplayMsgVmf = 7 };
+// Stock DISPLAY_MSG::type values: 3 power (0x00063830), 6 audio (0x00049f24),
+// 7 AM/FM (0x00063bd8), 8 media (0x00063e54), 9 BT (0x00063f28).
+enum {
+    kDisplayMsgPower = 3,
+    kDisplayMsgAudio = 6,
+    kDisplayMsgVmf = 7,
+    kDisplayMsgMedia = 8,
+    kDisplayMsgBt = 9
+};
 
 // Body of VDisplayTask::PostSubsystemMsg (0x00063bd8): zeroes *out, then
 // type 7, len = min(n + 2, 0xfff), grp / sub, and min(n, 0xffe) payload
 // bytes. data == NULL leaves *out untouched and returns false.
 bool PackDisplayMsg(uint8_t grp, uint8_t sub, const uint8_t* data, uint16_t n, DISPLAY_MSG* out);
+// Same build with another message type (0x00063e54 uses kDisplayMsgMedia).
+bool PackDisplayMsgType(int32_t type, uint8_t grp, uint8_t sub, const uint8_t* data, uint16_t n,
+                        DISPLAY_MSG* out);
 
 #endif // RCD330_HMI_DISPLAY_DISPLAY_MSG_H

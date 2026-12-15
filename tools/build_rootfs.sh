@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/tools/guest_media.sh"
 FW_SRC=""
 FORCE=0
 USER_OUT_CPIO=""
@@ -9,6 +10,9 @@ USER_OUT_ZIMAGE=""
 CODING_FILE=""
 HMI_SRC=""
 PROFILE_ENV=()
+BASE_ROOTFS=""
+BASE_ROOTFS_SET=0
+FULL_REPACK=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -48,8 +52,26 @@ while [[ $# -gt 0 ]]; do
             FW_SRC="${1#*=}"
             shift
             ;;
+        --base-rootfs)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --base-rootfs requires a directory argument" >&2
+                exit 1
+            fi
+            BASE_ROOTFS="$2"
+            BASE_ROOTFS_SET=1
+            shift 2
+            ;;
+        --base-rootfs=*)
+            BASE_ROOTFS="${1#*=}"
+            BASE_ROOTFS_SET=1
+            shift
+            ;;
         --force|--rebuild)
             FORCE=1
+            shift
+            ;;
+        --full-repack)
+            FULL_REPACK=1
             shift
             ;;
         --coding-file)
@@ -90,7 +112,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -*)
             echo "Unknown option: $1" >&2
-            echo "Usage: $0 [<firmware.tar>] [--fw <firmware.tar>] [--force] [--out-cpio <path>] [--out-zimage <path>] [--hmi <path>] [--profile-env KEY=VAL]..." >&2
+            echo "Usage: $0 [<firmware.tar>] [--fw <firmware.tar>] [--base-rootfs <dir>] [--force] [--full-repack] [--out-cpio <path>] [--out-zimage <path>] [--hmi <path>] [--profile-env KEY=VAL]..." >&2
             exit 1
             ;;
         *)
@@ -104,6 +126,18 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$BASE_ROOTFS_SET" -eq 1 ]]; then
+    if [[ -z "$BASE_ROOTFS" ]] || [[ ! -f "$BASE_ROOTFS/usr/local/qte4.7.4/lib/libQtCore.so.4.7.4" ]]; then
+        echo "Error: --base-rootfs missing usr/local/qte4.7.4/lib/libQtCore.so.4.7.4 (got: $BASE_ROOTFS)" >&2
+        exit 1
+    fi
+fi
+
+BASE_ROOTFS_ABS=""
+if [[ -n "$BASE_ROOTFS" ]]; then
+    BASE_ROOTFS_ABS="$(cd "$BASE_ROOTFS" && pwd -P)"
+fi
 
 if [[ -z "$FW_SRC" ]]; then
     FW_SRC="$ROOT_DIR/original-fw/std_plus_pss-6.5inch_5624_VW_PQ_ROW.tar"
@@ -122,14 +156,15 @@ else
     PATH_HASH="$(printf '%s' "$FW_DIR_ABS/$FW_BASE.tar" | cksum | awk '{print $1}')"
     FW_ID="${FW_BASE}_${PATH_HASH}"
 fi
+if [[ -n "$BASE_ROOTFS" ]]; then
+    FW_ID="${FW_ID}_base"
+fi
 
 CACHE_DIR="$ROOT_DIR/build/cache/$FW_ID"
 STAGE_DIR="$CACHE_DIR/stage"
 CACHE_ZIMAGE="$CACHE_DIR/zImage"
 CACHE_CPIO="$CACHE_DIR/rootfs.cpio.gz"
 CACHE_VIP_IMAGE="$CACHE_DIR/vipImage.bin"
-FACTORY_BASE_STAGE="$ROOT_DIR/build/factory_base_stage"
-FACTORY_BASE_CPIO="$ROOT_DIR/build/factory_base.cpio.gz"
 # --hmi / --profile-env build this variant; the stock rootfs.cpio.gz and the
 # stage (also the link sysroot for src/hmi) are never modified.
 VARIANT_CPIO="$CACHE_DIR/rootfs_hmi.cpio.gz"
@@ -149,10 +184,23 @@ for kv in ${PROFILE_ENV[@]+"${PROFILE_ENV[@]}"}; do
     fi
 done
 
-# Variant cpio = stage minus the replaced files, followed by a second cpio
-# archive holding the replacements (the kernel unpacks concatenated archives).
-# Only regular files go into the overlay archive: a directory entry would
-# re-chmod/chown the existing /opt or /etc.
+build_variant_cpio_full() {
+    local overlay="$1"
+    shift
+    local find_excl=("$@")
+    echo "Creating full-repack variant initramfs $VARIANT_CPIO (hmi: ${HMI_SRC:-stock}, profile env: ${#PROFILE_ENV[@]})..."
+    rm -f "$VARIANT_CPIO"
+    {
+        (cd "$STAGE_DIR" && find . "${find_excl[@]}" -print0 | cpio -0 -o -H newc 2>/dev/null)
+        (cd "$overlay" && find . -type f -print0 | cpio -0 -o -H newc 2>/dev/null)
+    } | gzip -1 > "$VARIANT_CPIO"
+}
+
+# Variant cpio = cached stock rootfs.cpio.gz concatenated with a tiny gzipped
+# overlay archive holding only the replaced regular files (Linux initramfs.c
+# unpacks concatenated .cpio.gz streams in order and unlinks/overwrites
+# existing regular files on collision). Only regular files go into the overlay:
+# a directory entry would re-chmod/chown the existing /opt or /etc.
 build_variant_cpio() {
     local overlay
     overlay="$(mktemp -d)"
@@ -183,12 +231,15 @@ build_variant_cpio() {
         find_excl+=(! -path ./opt/launch.sh)
     fi
 
-    echo "Creating variant initramfs $VARIANT_CPIO (hmi: ${HMI_SRC:-stock}, profile env: ${#PROFILE_ENV[@]})..."
-    rm -f "$VARIANT_CPIO"
-    {
-        (cd "$STAGE_DIR" && find . "${find_excl[@]}" -print0 | cpio -0 -o -H newc 2>/dev/null)
-        (cd "$overlay" && find . -type f -print0 | cpio -0 -o -H newc 2>/dev/null)
-    } | gzip -1 > "$VARIANT_CPIO"
+    if [[ "$FULL_REPACK" -eq 1 ]]; then
+        build_variant_cpio_full "$overlay" "${find_excl[@]}"
+    else
+        local overlay_gz="$overlay/overlay.cpio.gz"
+        echo "Creating fast variant initramfs $VARIANT_CPIO (hmi: ${HMI_SRC:-stock}, profile env: ${#PROFILE_ENV[@]})..."
+        (cd "$overlay" && find . -type f ! -name 'overlay.cpio.gz' -print0 | cpio -0 -o -H newc 2>/dev/null | gzip -1 > "$overlay_gz")
+        rm -f "$VARIANT_CPIO"
+        cat "$CACHE_CPIO" "$overlay_gz" > "$VARIANT_CPIO"
+    fi
     rm -rf "$overlay"
     echo "Done: $VARIANT_CPIO"
 
@@ -198,9 +249,21 @@ build_variant_cpio() {
     fi
 }
 
-# A variant only needs the staged stock rootfs; reuse it unless --force.
-if [[ "$WANT_VARIANT" -eq 1 ]] && [[ "$FORCE" -eq 0 ]] && [[ -f "$CACHE_CPIO" ]] && \
-   [[ -f "$CACHE_ZIMAGE" ]] && [[ -f "$STAGE_DIR/etc/profile" ]]; then
+BASE_STAMP_OK=1
+if [[ -n "$BASE_ROOTFS_ABS" ]]; then
+    if [[ ! -f "$CACHE_DIR/.base_rootfs" ]] || \
+       [[ "$(cat "$CACHE_DIR/.base_rootfs" 2>/dev/null || true)" != "$BASE_ROOTFS_ABS" ]] || \
+       [[ "$BASE_ROOTFS_ABS/usr/local/qte4.7.4/lib/libQtCore.so.4.7.4" -nt "$CACHE_CPIO" ]]; then
+        BASE_STAMP_OK=0
+    fi
+elif [[ -e "$CACHE_DIR/.base_rootfs" ]]; then
+    BASE_STAMP_OK=0
+fi
+
+# Reuse the staged stock rootfs for variants when the factory media files are current.
+if [[ "$WANT_VARIANT" -eq 1 ]] && [[ "$FORCE" -eq 0 ]] && [[ "$BASE_STAMP_OK" -eq 1 ]] && \
+   [[ -f "$CACHE_CPIO" ]] && [[ -f "$CACHE_ZIMAGE" ]] && [[ -f "$STAGE_DIR/etc/profile" ]] && \
+   [[ ! "$FACTORY_BASE_CPIO" -nt "$CACHE_CPIO" ]] && ! guest_media_changed; then
     build_variant_cpio
     exit 0
 fi
@@ -224,11 +287,13 @@ fi
 "$ROOT_DIR/tools/build_shims.sh"
 
 NEED_FACTORY_BASE=0
-if [[ "$FORCE" -eq 1 ]] || [[ ! -f "$FACTORY_BASE_CPIO" ]] || [[ ! -d "$FACTORY_BASE_STAGE/bin" ]]; then
+if [[ "$FORCE" -eq 1 || ! -f "$FACTORY_BASE_CPIO" || ! -d "$FACTORY_BASE_STAGE/bin" ]] ||
+   guest_media_changed; then
     NEED_FACTORY_BASE=1
 else
     for dep in \
         "$ROOT_DIR/tools/build_rootfs.sh" \
+        "$ROOT_DIR/tools/guest_media.sh" \
         "$ROOT_DIR/tools/build_shims.sh" \
         "$BUSYBOX_BIN" \
         "$ROOT_DIR/build/arm_init/init" \
@@ -323,6 +388,17 @@ EOF
         ln -sf /usr/lib/libQtCore.so.4 "$FACTORY_BASE_STAGE/usr/local/qte4.7.4/lib/libQtCore.so.4"
     fi
 
+    for path in "${GUEST_MEDIA_FILES[@]}"; do
+        src="$(guest_media_source "$path")"
+        if [[ -f "$src" ]]; then
+            mkdir -p "$FACTORY_BASE_STAGE/${path%/*}"
+            cp -L "$src" "$FACTORY_BASE_STAGE/$path"
+        fi
+    done
+    if [[ -f "$FACTORY_BASE_STAGE/$GST_PLUGIN_SCANNER" ]]; then
+        chmod 755 "$FACTORY_BASE_STAGE/$GST_PLUGIN_SCANNER"
+    fi
+
     rm -f "$FACTORY_BASE_CPIO"
     (cd "$FACTORY_BASE_STAGE" && find . -print0 | cpio -0 -o -H newc 2>/dev/null | gzip -1 > "$FACTORY_BASE_CPIO")
 fi
@@ -332,7 +408,7 @@ if [[ -d "$STAGE_DIR" ]]; then
     chmod -R u+rwX "$STAGE_DIR" 2>/dev/null || true
     rm -rf "$STAGE_DIR"
 fi
-rm -f "$CACHE_ZIMAGE" "$CACHE_CPIO" "$CACHE_VIP_IMAGE"
+rm -f "$CACHE_ZIMAGE" "$CACHE_CPIO" "$CACHE_VIP_IMAGE" "$CACHE_DIR/.base_rootfs"
 mkdir -p "$STAGE_DIR"/{bin,sbin,etc,usr/bin,usr/sbin,dev,proc,sys,tmp,pss1,pss2/app_data,sysupdate,mnt/rwfs,root}
 
 tar -xf "$FW_SRC" -C "$STAGE_DIR"
@@ -361,20 +437,81 @@ fi
 # Strip installer-only files not needed inside runtime initramfs
 rm -rf "$STAGE_DIR/u-boot.bin" "$STAGE_DIR/vipImage.bin" "$STAGE_DIR/config.txt" "$STAGE_DIR/script"
 
-# Overlay Factory Base Layer without writing through destination symlinks.
+# Overlay the Factory Base Layer without replacing media files supplied by the firmware.
+FACTORY_TAR_ARGS=(-cf -)
+for path in "${GUEST_MEDIA_FILES[@]}"; do
+    if [[ -e "$STAGE_DIR/$path" || -L "$STAGE_DIR/$path" ]]; then
+        FACTORY_TAR_ARGS+=(--exclude="./$path")
+    fi
+done
 # NB: GNU tar 1.35 (Fedora) makes --unlink-first (-U) attempt to unlink
 # directory members too -- including the archive's "." entry -- which fails
 # with EINVAL on "." and ENOTEMPTY on populated dirs. --overwrite replaces
 # existing files and swaps a dest symlink for the overlay's real entry in
 # place (no write-through), while --keep-directory-symlink avoids clobbering
 # dir symlinks; together they match -U's intent portably across tar versions.
-(cd "$FACTORY_BASE_STAGE" && tar -cf - .) | (cd "$STAGE_DIR" && tar --overwrite --keep-directory-symlink -xf -)
+(cd "$FACTORY_BASE_STAGE" && tar "${FACTORY_TAR_ARGS[@]}" .) | (cd "$STAGE_DIR" && tar --overwrite --keep-directory-symlink -xf -)
+
+if [[ -n "$BASE_ROOTFS" ]]; then
+    mkdir -p "$STAGE_DIR/usr/local/qte4.7.4/lib" "$STAGE_DIR/usr/lib"
+    rm -f "$STAGE_DIR/usr/lib/libQtCore.so.4" "$STAGE_DIR/usr/local/qte4.7.4/lib/libQtCore.so.4"*
+    cp -f "$BASE_ROOTFS/usr/local/qte4.7.4/lib/libQtCore.so.4.7.4" "$STAGE_DIR/usr/local/qte4.7.4/lib/libQtCore.so.4.7.4"
+    chmod 755 "$STAGE_DIR/usr/local/qte4.7.4/lib/libQtCore.so.4.7.4"
+    ln -sf libQtCore.so.4.7.4 "$STAGE_DIR/usr/local/qte4.7.4/lib/libQtCore.so.4"
+    ln -sf libQtCore.so.4.7.4 "$STAGE_DIR/usr/local/qte4.7.4/lib/libQtCore.so.4.7"
+    ln -sf /usr/local/qte4.7.4/lib/libQtCore.so.4.7.4 "$STAGE_DIR/usr/lib/libQtCore.so.4"
+
+    for libdir in lib usr/lib; do
+        if [[ -d "$BASE_ROOTFS/$libdir" ]]; then
+            mkdir -p "$STAGE_DIR/$libdir"
+            for src in "$BASE_ROOTFS/$libdir"/libfreetype* "$BASE_ROOTFS/$libdir"/libts*; do
+                if [[ -e "$src" || -L "$src" ]]; then
+                    dst="$STAGE_DIR/$libdir/$(basename "$src")"
+                    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+                        cp -a "$src" "$dst"
+                    fi
+                fi
+            done
+        fi
+    done
+fi
+
+# Base-rootfs ALSA config. Retail update .tars are partial overlays without
+# /usr/share/alsa (only full NAND dumps carry it); without alsa.conf every
+# snd_pcm_open() fails, so opt/media's gstreamer alsasink never opens hw:0,2
+# and tracks report 0 s / "Error: Device". tools/guest_alsa holds the stock
+# upstream alsa-lib 1.0.24.1 (the guest libasound version) alsa.conf,
+# cards/aliases.conf and pcm/*.conf; /etc/asound.conf stays stock.
+if [[ ! -f "$STAGE_DIR/usr/share/alsa/alsa.conf" ]]; then
+    mkdir -p "$STAGE_DIR/usr/share"
+    cp -R "$ROOT_DIR/tools/guest_alsa/usr/share/alsa" "$STAGE_DIR/usr/share/"
+fi
 
 # Ensure /lib/ld-linux.so.3 is a real file so Linux 3.0.35 execve always finds PT_INTERP
 if [[ -f "$STAGE_DIR/lib/ld-2.13.so" ]]; then
     rm -f "$STAGE_DIR/lib/ld-linux.so.3"
     cp "$STAGE_DIR/lib/ld-2.13.so" "$STAGE_DIR/lib/ld-linux.so.3"
     chmod 755 "$STAGE_DIR/lib/ld-linux.so.3"
+fi
+
+# Prevent mdev -> /usr/bin/msc -> race_daemon from scanning internal --pss-img SCSI LUN
+if [[ -f "$STAGE_DIR/usr/bin/msc" ]] && ! grep -q 'PSS_STORAGE' "$STAGE_DIR/usr/bin/msc"; then
+    python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text(encoding="latin1").splitlines(keepends=True)
+guard = (
+    "if grep -q '\''PSS_STORAGE'\'' \"/sys/block/${MDEV%%[0-9]*}/device/model\" 2>/dev/null; then\n"
+    "    exit 0\n"
+    "fi\n"
+)
+if lines and lines[0].startswith("#!"):
+    out = [lines[0], guard] + lines[1:]
+else:
+    out = [guard] + lines
+p.write_text("".join(out), encoding="latin1")
+' "$STAGE_DIR/usr/bin/msc"
+    chmod 755 "$STAGE_DIR/usr/bin/msc"
 fi
 
 # Populate /pss1 from /opt defaults (matching rcS first-boot behavior)
@@ -444,6 +581,11 @@ ln -sf sbin/init "$STAGE_DIR/init"
 echo "Creating initramfs $CACHE_CPIO..."
 rm -f "$CACHE_CPIO"
 (cd "$STAGE_DIR" && find . -print0 | cpio -0 -o -H newc 2>/dev/null | gzip -1 > "$CACHE_CPIO")
+if [[ -n "$BASE_ROOTFS_ABS" ]]; then
+    printf '%s\n' "$BASE_ROOTFS_ABS" > "$CACHE_DIR/.base_rootfs"
+else
+    rm -f "$CACHE_DIR/.base_rootfs"
+fi
 echo "Done: $CACHE_CPIO"
 
 if [[ -n "$USER_OUT_ZIMAGE" ]] && [[ -f "$CACHE_ZIMAGE" ]] && ! [[ "$USER_OUT_ZIMAGE" -ef "$CACHE_ZIMAGE" ]]; then

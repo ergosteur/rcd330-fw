@@ -35,6 +35,7 @@ public:
     void SetPowerNotifySink(IPowerNotifySink* sink);
 
     void SendWakeStateToPowerAgent(int wake_state);
+    void SendBtTelephoneStatus(uint8_t state);
     void SetBacklightOnOFF(uint8_t on);
     void SetHMIOn();
     void SetHMIOff();
@@ -44,16 +45,32 @@ public:
     void RecoverSetupMainPage();
 
     uint8_t GetPlatformType() const;
+    // +0x65: the VIP ACC status (0 off). Name is ours.
+    bool IsAccOn() const;
+    // +0x9c: group 0x0c sub 0x12 data[0]; bit 0 = Bluetooth coded. Name is
+    // ours.
+    uint8_t GetBtCodingFlags() const;
+    // +0x66, the VIP ignition status (0 off).
+    uint8_t GetIgnitionStatus() const;
     // Stock name; returns the backlight state SetBacklightOnOFF stored (+0x85).
     uint8_t IsHMIOn() const;
     void SetRvcCoded(uint8_t coded);
     void SetStartupDone(uint8_t state);
     uint8_t GetAuxMode() const;
+    // +0x14: group 0x0c sub 0x0f data[0] != 0 (gates the media eject flow).
+    // Name is ours.
+    uint8_t GetDiscStatus() const { return m_disc_status; }
+    // +0x17: PA_OUT_DEV_STS data[1] bits 4..5 (SD slot). Name is ours.
+    uint8_t GetSdSlotStatus() const { return m_sd_slot_status; }
+    // +0x0b: set by the MEDIA key while the HMI is off. Name is ours.
+    void SetKeyWakeFlag() { m_key_wake = 1; }
     uint8_t GetPowerState() const;
     void GetTimeDisplayFlags(uint8_t* f0, uint8_t* f1, uint8_t* f2) const;
     int GetRecoverPage() const;
     uint8_t GetPhoneWakeFlag() const;
+    bool GetECallMuteStatus() const;
     uint8_t GetRemoteWakeFlag() const;
+    void SetBtCallInterrupt(bool active);
     // +0x8d, set by the temperature-protection power mode.
     uint8_t GetTempProtect() const;
     // +0x88: bit 1 of a PSS coding byte (names ours). The lowline tuner page
@@ -64,6 +81,10 @@ public:
     void GetPwrCurStateToPowerAgent();
     // Replies to pwr_agent's periodic watchdog ping (0x6e:0xd9 -> {0b 02 00 03 6e a b}).
     void SendHeartbeatToPowerAgent(uint8_t status, uint8_t reason);
+    // 0x00056524: sends VIP/pwr_agent active-call handover ACK (0x8f:0x2e {1}).
+    void SendActiveCallHandoverAck();
+    uint32_t GetHandoverTime() const { return m_handover_time; }
+    void SetSavedHandoverTicks(uint32_t ticks);
     // +0x04: set while the HMI is running (RUN / TEMP_ON), read by
     // VDisplayProxy and VAudioProxy.
     uint8_t GetHmiRunFlag() const { return m_hmi_run; }
@@ -88,6 +109,9 @@ private:
     uint8_t m_grp0d_0;            // +0x1c
     uint8_t m_grp0d_1;            // +0x1d
     uint8_t m_aux_mode;           // +0x1e
+    uint8_t m_key_wake;           // +0x0b
+    uint8_t m_disc_status;        // +0x14
+    uint8_t m_sd_slot_status;     // +0x17
     uint8_t m_running_init;       // +0x16: 1 after WS_RUNNING
     uint8_t m_audio_mode;         // +0x64: VIP audio mode (0x74:0x01 0x81)
     uint8_t m_acc_status;         // +0x65
@@ -103,9 +127,13 @@ private:
     uint8_t m_remote_wake;        // +0x8e
     uint8_t m_phone_wake;         // +0x8f
     uint8_t m_ign_mode_c;         // +0x9b: mode == 0x0c
+    uint8_t m_bt_coding;          // +0x9c
     int m_recover_page;           // +0xa0
+    mutable int m_ecall_mute;    // +0xa4 (atomically published)
     uint8_t m_first_wake_reason;  // +0xa7
     uint8_t m_wake_reason;        // +0xaf
+    uint32_t m_handover_time;     // +0x0c
+    uint32_t m_saved_handover_ticks; // +0x10
 };
 
 #endif // RCD330_HMI_CONTROL_LOGIC_SUBSYSTEM_POWER_VPOWERPROXY_H

@@ -294,6 +294,13 @@ CompositeItem* ControlCreator::CreateComposite(uint8_t screen_id, uint32_t tag, 
     return ParentAddItem(0, CreateComposite(GetElementRoot(screen_id, tag), x, y, w, h, form));
 }
 
+// 0x002d879c ControlCreator::CreateCompositeBackground
+CompositeBackground* ControlCreator::CreateCompositeBackground(ComplexControl* parent, uint8_t screen_id,
+                                                               uint32_t tag, int32_t x, int32_t y, int32_t w,
+                                                               int32_t h, int form) {
+    return ParentAddItem(parent, CreateCompositeBackground(GetElementRoot(screen_id, tag), x, y, w, h, form));
+}
+
 // Name is ours (the station list rows' backgrounds, no parent).
 // 0x002d8800 ControlCreator::CreateCompositeBackground
 CompositeBackground* ControlCreator::CreateCompositeBackground(uint8_t screen_id, uint32_t tag, int32_t x, int32_t y,
@@ -326,10 +333,28 @@ VSelectButtonCtrl* ControlCreator::CreateSelectButton(uint8_t screen_id, uint32_
     return ParentAddItem(0, CreateSelectButton(GetElementRoot(screen_id, tag), x, y, w, h, form));
 }
 
+// One image part of (screen_id, tag), moving with the node's own tag.
+// 0x002d7860 ControlCreator::CreateImage
+IgdtImageItem* ControlCreator::CreateImage(ComplexControl* parent, uint8_t screen_id, uint32_t tag) {
+    const IgdtNode* node = GetElementRoot(screen_id, tag);
+    return ParentAddItem(parent, CreateImage(node, node ? node->tag : 0));
+}
+
+// 0x002d78a0 ControlCreator::CreateImage
+IgdtImageItem* ControlCreator::CreateImage(uint8_t screen_id, uint32_t tag) {
+    const IgdtNode* node = GetElementRoot(screen_id, tag);
+    return ParentAddItem(0, CreateImage(node, node ? node->tag : 0));
+}
+
 // Name is ours.
 // 0x002d79b0 ControlCreator::CreateDynamicItem
 VDynamicItem* ControlCreator::CreateDynamicItem(ComplexControl* parent, uint8_t screen_id, uint32_t tag) {
     return ParentAddItem(parent, CreateDynamicItem(GetElementRoot(screen_id, tag)));
+}
+
+// 0x002d79e4 ControlCreator::CreateDynamicItem
+VDynamicItem* ControlCreator::CreateDynamicItem(uint8_t screen_id, uint32_t tag) {
+    return ParentAddItem(0, CreateDynamicItem(GetElementRoot(screen_id, tag)));
 }
 
 // Name is ours: stock inlines ParentAddItem (its log names it).
@@ -379,6 +404,12 @@ IgdtTextItem* ControlCreator::CreateTextItem(ComplexControl* parent, uint8_t scr
     return ParentAddItem(parent, CreateText(node, node ? node->tag : 0));
 }
 
+// 0x002d7918 ControlCreator::CreateText
+IgdtTextItem* ControlCreator::CreateText(uint8_t screen_id, uint32_t tag) {
+    const IgdtNode* node = GetElementRoot(screen_id, tag);
+    return ParentAddItem(0, CreateText(node, node ? node->tag : 0));
+}
+
 // Name is ours.
 // 0x002d9a68 ControlCreator::CreateMultiText
 VMultiTextCtrl* ControlCreator::CreateMultiText(ComplexControl* parent, uint8_t screen_id, uint32_t tag) {
@@ -425,6 +456,16 @@ VTunerPresetsBar* ControlCreator::CreateTunerPresetsBar(ComplexControl* parent, 
     const IgdtNode* bar = GetElementRoot(screen_id, bar_tag);
     const IgdtNode* sw = GetElementRoot(screen_id, switcher_tag);
     return ParentAddItem(parent, CreateTunerPresetsBar(screen_id, bar, sw));
+}
+
+// 0x002db1d4 ControlCreator::ParentAddItem
+IgdtImageItem* ControlCreator::ParentAddItem(ComplexControl* parent, IgdtImageItem* item) {
+    if (!item) {
+        CREATOR_LOG(kNullFmt, "pControl", "ParentAddItem", 0xd6);
+    } else if (parent) {
+        parent->AddChild(item);
+    }
+    return item;
 }
 
 // 0x002db268 ControlCreator::ParentAddItem
