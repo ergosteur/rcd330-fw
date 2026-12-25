@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
+#include <QSet>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVector>
@@ -40,6 +41,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void updateStatusBadges();
@@ -62,6 +64,8 @@ private:
     LogTab *m_logTab = nullptr;
     MqbCarTab *m_mqbCarTab = nullptr;
     QVector<BezelButton *> m_bezelButtons;
+    BezelButton *bezelButton(const QString &keyName) const;
+    QSet<int> m_keysDown;
     QTimer m_qemuWatchTimer;
     bool m_initialCodingSynced = false;
     bool m_qemuExited = false;

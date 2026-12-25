@@ -23,6 +23,11 @@ public:
 
     void startScriptedHold(int durationMs);
     void cancelHold();
+    // Held until released, whatever has the focus: a keyboard key (pressDown/releaseUp),
+    // or Shift+click / middle click, which toggles it (chords with the mouse).
+    void pressDown();
+    void releaseUp();
+    void toggleLatch();
     bool isHeld() const { return m_state != HoldState::Idle; }
     QString keyName() const { return m_keyName; }
 
@@ -40,7 +45,7 @@ protected:
     void hideEvent(QHideEvent *event) override;
 
 private:
-    enum class HoldState { Idle, ManualHold, ScriptedHold };
+    enum class HoldState { Idle, ManualHold, ScriptedHold, Latched };
 
     void finishHold();
 

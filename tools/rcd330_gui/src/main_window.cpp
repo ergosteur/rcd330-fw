@@ -1,7 +1,15 @@
 #include "main_window.h"
 #include "rotary_knob_widget.h"
 
+#include <QAbstractItemView>
+#include <QAbstractSpinBox>
+#include <QApplication>
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QFile>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -67,7 +75,10 @@ MainWindow::MainWindow(const GuiConfig &cfg, QWidget *parent)
     leftCol->setSpacing(10);
     leftCol->addWidget(makeBezelButton("RADIO", "RADIO", BezelButton::HoldMode::StandardHardkey, chassis));
     leftCol->addWidget(makeBezelButton("MEDIA", "MEDIA", BezelButton::HoldMode::StandardHardkey, chassis));
-    leftCol->addWidget(makeBezelButton("PHONE", "PHONE", BezelButton::HoldMode::StandardHardkey, chassis));
+    // RCD330 Plus faceplate (PQ): RADIO and MEDIA on the left with the microphone below them,
+    // PHONE, APP and SETUP on the right. The unit has no VOICE key; it is kept, in the
+    // microphone's place, for the firmwares that know one.
+    leftCol->addWidget(makeBezelButton("MIC / VOICE", "VOICE", BezelButton::HoldMode::StandardHardkey, chassis));
     leftCol->addStretch(1);
     auto *volKnob = new RotaryKnobWidget("POWER / VOL", "−", "PWR", "POWER",
                                          BezelButton::HoldMode::PowerKey, "+", chassis);
@@ -113,9 +124,9 @@ MainWindow::MainWindow(const GuiConfig &cfg, QWidget *parent)
     // Right bezel column
     auto *rightCol = new QVBoxLayout();
     rightCol->setSpacing(10);
-    rightCol->addWidget(makeBezelButton("VOICE", "VOICE", BezelButton::HoldMode::StandardHardkey, chassis));
-    rightCol->addWidget(makeBezelButton("SETUP", "SETUP", BezelButton::HoldMode::StandardHardkey, chassis));
+    rightCol->addWidget(makeBezelButton("PHONE", "PHONE", BezelButton::HoldMode::StandardHardkey, chassis));
     rightCol->addWidget(makeBezelButton("APP", "APP", BezelButton::HoldMode::StandardHardkey, chassis));
+    rightCol->addWidget(makeBezelButton("SETUP", "SETUP", BezelButton::HoldMode::StandardHardkey, chassis));
     rightCol->addStretch(1);
     auto *tuneKnob = new RotaryKnobWidget("TUNE / OK", "◀", "OK", "TUNE_OK",
                                           BezelButton::HoldMode::StandardHardkey, "▶", chassis);
@@ -232,6 +243,7 @@ MainWindow::MainWindow(const GuiConfig &cfg, QWidget *parent)
         connect(&m_qemuWatchTimer, &QTimer::timeout, this, &MainWindow::checkQemuLiveness);
         m_qemuWatchTimer.start();
     }
+    qApp->installEventFilter(this);
 }
 
 MainWindow::~MainWindow() {
@@ -244,6 +256,9 @@ BezelButton *MainWindow::makeBezelButton(const QString &label, const QString &ke
                                          BezelButton::HoldMode mode, QWidget *parent) {
     auto *btn = new BezelButton(label, keyName, mode, parent);
     m_bezelButtons.append(btn);
+    btn->setToolTip(QStringLiteral("Keyboard: R RADIO, M MEDIA, P PHONE, V VOICE, S SETUP, A APP, E EJECT, U MUTE, "
+                                   "O/Return TUNE-OK, W POWER, arrows: dial and volume, H: SETUP+PHONE chord.\n"
+                                   "Shift+click or middle click: hold until clicked again. Right click: timed holds."));
     connect(btn, &BezelButton::keyPressed, this, [this](const QString &k) {
         m_vip.sendCommand(QString("BTN %1 1").arg(k));
     });
@@ -251,6 +266,70 @@ BezelButton *MainWindow::makeBezelButton(const QString &label, const QString &ke
         m_vip.sendCommand(QString("BTN %1 0").arg(k));
     });
     return btn;
+}
+
+BezelButton *MainWindow::bezelButton(const QString &keyName) const {
+    for (BezelButton *b : m_bezelButtons) {
+        if (b && b->keyName() == keyName) return b;
+    }
+    return nullptr;
+}
+
+// Keyboard for the faceplate: a key holds its button for as long as it is down, so two keys
+// make a chord. R RADIO, M MEDIA, P PHONE, V VOICE, S SETUP, A APP, E EJECT, U MUTE,
+// O or Return TUNE/OK, W POWER; Left/Right the tuning dial, Up/Down the volume; H holds
+// SETUP+PHONE for 3.5 s (the homebrew launcher's chord). Not while a text field has the focus.
+bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease) {
+        return QMainWindow::eventFilter(watched, event);
+    }
+    auto *ke = static_cast<QKeyEvent *>(event);
+    const bool down = event->type() == QEvent::KeyPress;
+    QWidget *fw = QApplication::focusWidget();
+    if (fw && (qobject_cast<QLineEdit *>(fw) || qobject_cast<QAbstractSpinBox *>(fw) ||
+               qobject_cast<QTextEdit *>(fw) || qobject_cast<QPlainTextEdit *>(fw) ||
+               qobject_cast<QComboBox *>(fw) || qobject_cast<QAbstractItemView *>(fw))) {
+        return false;
+    }
+    if (ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) return false;
+    static const struct { int key; const char *button; } keys[] = {
+        {Qt::Key_R, "RADIO"}, {Qt::Key_M, "MEDIA"}, {Qt::Key_P, "PHONE"}, {Qt::Key_V, "VOICE"},
+        {Qt::Key_S, "SETUP"}, {Qt::Key_A, "APP"}, {Qt::Key_E, "EJECT"}, {Qt::Key_U, "MUTE"},
+        {Qt::Key_O, "TUNE_OK"}, {Qt::Key_Return, "TUNE_OK"}, {Qt::Key_Enter, "TUNE_OK"},
+        {Qt::Key_W, "POWER"},
+    };
+    const int key = ke->key();
+    for (const auto &k : keys) {
+        if (k.key != key) continue;
+        if (ke->isAutoRepeat()) return true;
+        BezelButton *b = bezelButton(QString::fromLatin1(k.button));
+        if (!b) return false;
+        if (down) {
+            if (!m_keysDown.contains(key)) { m_keysDown.insert(key); b->pressDown(); }
+        } else if (m_keysDown.remove(key)) {
+            b->releaseUp();
+        }
+        return true;
+    }
+    if (key == Qt::Key_Left || key == Qt::Key_Right || key == Qt::Key_Up || key == Qt::Key_Down) {
+        if (down) {
+            const bool tune = key == Qt::Key_Left || key == Qt::Key_Right;
+            m_vip.sendCommand(QString("ENC %1 %2").arg(tune ? "TUNE" : "VOL")
+                                  .arg(key == Qt::Key_Right || key == Qt::Key_Up ? 1 : -1));
+        }
+        return true;
+    }
+    if (key == Qt::Key_H) {
+        if (down && !ke->isAutoRepeat()) {
+            BezelButton *s = bezelButton("SETUP"), *p = bezelButton("PHONE");
+            if (s && p && !s->isHeld() && !p->isHeld()) {
+                s->startScriptedHold(3800);
+                QTimer::singleShot(200, this, [p]() { p->startScriptedHold(3400); });
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 bool MainWindow::isDockVisible() const {

@@ -137,7 +137,8 @@ private slots:
         QCOMPARE(w.mapWidgetToFramebuffer(QPointF(-50, -10)), QPoint(0, 0));
         QCOMPARE(w.mapWidgetToFramebuffer(QPointF(1200, 900)), QPoint(799, 479));
 
-        w.resize(400, 240);
+        QCOMPARE(w.size(), QSize(800, 480));     // the screen is shown pixel for pixel
+        w.setFixedSize(400, 240);                // the mapping still scales if a size is forced
         QCOMPARE(w.mapWidgetToFramebuffer(QPointF(200, 120)), QPoint(400, 240));
 
         QByteArray ev = RfbSession::buildPointerEvent(1, 320, 240);
@@ -308,6 +309,91 @@ private slots:
         QCOMPARE(win.codingTab()->currentPlatform(), QString("MQB"));
         QVERIFY(!win.codingTab()->isPqVehicleRowVisible());
         QVERIFY(win.codingTab()->isMqbVehicleRowVisible());
+    }
+
+    void testKeyboardHoldsButtonsAndShiftClickLatches() {
+        GuiConfig cfg;
+        cfg.vipHost = "127.0.0.1";
+        cfg.vipPort = 1;
+        cfg.vncHost = "127.0.0.1";
+        cfg.vncPort = 1;
+        MainWindow win(cfg);
+        win.show();
+        auto held = [&win](const QString &name) {
+            for (BezelButton *b : win.findChildren<BezelButton *>()) {
+                if (b->keyName() == name) return b->isHeld();
+            }
+            return false;
+        };
+        // two keys down at once: a chord
+        QTest::keyPress(&win, Qt::Key_S);
+        QTest::keyPress(&win, Qt::Key_P);
+        QVERIFY(held("SETUP"));
+        QVERIFY(held("PHONE"));
+        QVERIFY(!held("RADIO"));
+        QTest::keyRelease(&win, Qt::Key_P);
+        QVERIFY(held("SETUP"));
+        QVERIFY(!held("PHONE"));
+        QTest::keyRelease(&win, Qt::Key_S);
+        QVERIFY(!held("SETUP"));
+        // H: the launcher's chord, both held for seconds without a key staying down
+        QTest::keyClick(&win, Qt::Key_H);
+        QTest::qWait(400);
+        QVERIFY(held("SETUP"));
+        QVERIFY(held("PHONE"));
+        // Shift+click latches, a click releases
+        BezelButton *radio = nullptr;
+        for (BezelButton *b : win.findChildren<BezelButton *>()) {
+            if (b->keyName() == "RADIO") radio = b;
+        }
+        QVERIFY(radio);
+        QTest::mouseClick(radio, Qt::LeftButton, Qt::ShiftModifier);
+        QVERIFY(radio->isHeld());
+        QTest::mouseClick(radio, Qt::LeftButton);
+        QVERIFY(!radio->isHeld());
+    }
+
+    void testTunerStationSetsEuropeAndNorthAmerica() {
+        VehicleTab tab;
+        QStringList sent;
+        connect(&tab, &VehicleTab::commandRequested, &tab, [&sent](const QString &c) { sent.append(c); });
+        auto *region = tab.findChild<QPushButton *>("tunerRegionBtn");
+        auto *first = tab.findChild<QPushButton *>("tunerStation0");
+        auto *last = tab.findChild<QPushButton *>("tunerStation5");
+        QVERIFY(region && first && last);
+        first->click();
+        QCOMPARE(sent.last(), QString("TUNER 8750 VW RADIO"));
+        region->click();                    // North America: odd tenths
+        QCOMPARE(first->text(), QString("88.1 JAZZ FM"));
+        first->click();
+        QCOMPARE(sent.last(), QString("TUNER 8810 JAZZ FM"));
+        last->click();
+        QCOMPARE(sent.last(), QString("TUNER 10790 CLASSIC"));
+        region->click();                    // and back
+        first->click();
+        QCOMPARE(sent.last(), QString("TUNER 8750 VW RADIO"));
+        // doors: one switch each, the mask is what is open
+        auto *driver = tab.findChild<QPushButton *>("doorDriver");
+        auto *rearLeft = tab.findChild<QPushButton *>("doorRearLeft");
+        auto *hatch = tab.findChild<QPushButton *>("doorHatch");
+        auto *closed = tab.findChild<QPushButton *>("doorsAllClosed");
+        QVERIFY(driver && rearLeft && hatch && closed);
+        driver->click();
+        QCOMPARE(sent.last(), QString("DOORS 8"));
+        rearLeft->click();
+        QCOMPARE(sent.last(), QString("DOORS 9"));
+        hatch->click();
+        QCOMPARE(sent.last(), QString("DOORS 25"));
+        driver->click();
+        QCOMPARE(sent.last(), QString("DOORS 17"));
+        closed->click();
+        QCOMPARE(sent.last(), QString("DOORS 0"));
+        QVERIFY(!hatch->isChecked());
+        auto *mk5 = tab.findChild<QPushButton *>("mk5TimeBtn");     // time of day, empty date
+        QVERIFY(mk5);
+        mk5->click();
+        QVERIFY(sent.last().startsWith("TIME 2000 0 0 "));
+        QCOMPARE(sent.last().split(' ').size(), 7);
     }
 
     void testMainWindowDetectsExitedQemuZombie() {

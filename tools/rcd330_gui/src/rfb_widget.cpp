@@ -7,9 +7,10 @@
 #include <cmath>
 
 RfbScreenWidget::RfbScreenWidget(QWidget *parent) : QWidget(parent) {
-    setMinimumSize(400, 240);
+    // the unit's screen pixel for pixel: a layout short of room must not squeeze it (with a
+    // minimum of 400x240 it was drawn 800x444 and lost rows of the picture)
+    setFixedSize(800, 480);
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    resize(800, 480);
     setMouseTracking(false);
     setCursor(Qt::PointingHandCursor);
     setFocusPolicy(Qt::StrongFocus);
@@ -198,6 +199,8 @@ void RfbScreenWidget::focusOutEvent(QFocusEvent *event) {
 void RfbScreenWidget::paintEvent(QPaintEvent *) {
     QPainter p(this);
     if (m_connected) {
+        // the widget is rarely 800x480: without smoothing whole rows of the picture are dropped
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.drawImage(rect(), m_session.framebuffer());
         if (!m_backlightOn) {
             p.fillRect(rect(), QColor(0, 0, 0, 180));

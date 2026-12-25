@@ -6,6 +6,7 @@
 #include <QHBoxLayout>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <QVector>
 
 VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
     auto *root = new QHBoxLayout(this);
@@ -159,14 +160,41 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
     // Doors Open
     canGrid->addWidget(new QLabel("Doors Open", canBox), row, 0);
     auto *doorRow = new QHBoxLayout();
-    const struct { const char *lbl; const char *cmd; } doors[] = {
-        {"All Closed", "DOORS 0"}, {"FL", "DOORS 1"}, {"FR", "DOORS 2"}, {"All Open", "DOORS 15"}
+    // One switch for each door and the hatch. The bits of "DOORS <mask>" as the unit shows
+    // them (checked against a Golf 5): 1 rear left, 2 rear right, 4 passenger, 8 driver,
+    // 16 hatch.
+    const struct { const char *lbl; const char *obj; int bit; } doors[] = {
+        {"Driver", "doorDriver", 8}, {"Passenger", "doorPassenger", 4},
+        {"Rear L", "doorRearLeft", 1}, {"Rear R", "doorRearRight", 2}, {"Hatch", "doorHatch", 16},
     };
+    QVector<QPushButton *> doorBtns;
     for (const auto &d : doors) {
         auto *b = new QPushButton(d.lbl, canBox);
-        connect(b, &QPushButton::clicked, this, [this, c = QString(d.cmd)]() { emit commandRequested(c); });
+        b->setObjectName(d.obj);
+        b->setCheckable(true);
+        b->setProperty("doorBit", d.bit);
         doorRow->addWidget(b);
+        doorBtns.append(b);
     }
+    auto *doorsClosedBtn = new QPushButton("All Closed", canBox);
+    doorsClosedBtn->setObjectName("doorsAllClosed");
+    doorRow->addWidget(doorsClosedBtn);
+    for (QPushButton *b : doorBtns) {
+        connect(b, &QPushButton::toggled, this, [this, doorBtns]() {
+            int mask = 0;
+            for (QPushButton *x : doorBtns) {
+                if (x->isChecked()) mask |= x->property("doorBit").toInt();
+            }
+            emit commandRequested(QString("DOORS %1").arg(mask));
+        });
+    }
+    connect(doorsClosedBtn, &QPushButton::clicked, this, [this, doorBtns]() {
+        for (QPushButton *x : doorBtns) {
+            const QSignalBlocker block(x);
+            x->setChecked(false);
+        }
+        emit commandRequested(QStringLiteral("DOORS 0"));
+    });
     canGrid->addLayout(doorRow, row++, 1, 1, 2);
 
     // Handbrake (IPCL 0x06:0x03) / CAN Language
@@ -225,7 +253,19 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
                                   .arg(now.time().minute())
                                   .arg(now.time().second()));
     });
-    canGrid->addWidget(timeBtn, row++, 1, 1, 2);
+    // A Golf 5 (PQ35) cluster was seen sending the time of day with an empty date, "2000-00-00":
+    // the unit then keeps 1970-01-01 as its date and takes hour and minute only.
+    auto *mk5TimeBtn = new QPushButton("MK5 Time Sync (no date)", canBox);
+    mk5TimeBtn->setObjectName("mk5TimeBtn");
+    mk5TimeBtn->setToolTip("Host time of day with the date a Golf 5 sends: year 2000, month 0, day 0");
+    connect(mk5TimeBtn, &QPushButton::clicked, this, [this]() {
+        const QTime now = QTime::currentTime();
+        emit commandRequested(QString("TIME 2000 0 0 %1 %2 %3").arg(now.hour()).arg(now.minute()).arg(now.second()));
+    });
+    auto *timeRow = new QHBoxLayout();
+    timeRow->addWidget(timeBtn);
+    timeRow->addWidget(mk5TimeBtn);
+    canGrid->addLayout(timeRow, row++, 1, 1, 2);
 
     root->addWidget(canBox, 3);
 
@@ -313,19 +353,48 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
     auto *tunerGrid = new QGridLayout(tunerBox);
     tunerGrid->setContentsMargins(10, 4, 10, 4);
     tunerGrid->setVerticalSpacing(4);
-    const struct { const char *lbl; const char *cmd; } stations[] = {
-        {"87.5 VW RADIO", "TUNER 8750 VW RADIO"},
-        {"91.2 BAYERN 3", "TUNER 9120 BAYERN 3"},
-        {"95.8 RCD 330", "TUNER 9580 RCD 330"},
-        {"98.5 SWR3", "TUNER 9850 SWR3"},
-        {"101.4 RADIO 1", "TUNER 10140 RADIO 1"},
-        {"104.6 CLASSIC", "TUNER 10460 CLASSIC"},
+    // Two sets of stations: Europe (100 kHz steps from 87.5 MHz) and North America (200 kHz
+    // steps on the odd tenths, 87.9 to 107.9 MHz), changed with the button in the first row.
+    struct Station { const char *lbl; const char *cmd; };
+    static const Station stationSets[2][6] = {
+        {
+            {"87.5 VW RADIO", "TUNER 8750 VW RADIO"},
+            {"91.2 BAYERN 3", "TUNER 9120 BAYERN 3"},
+            {"95.8 RCD 330", "TUNER 9580 RCD 330"},
+            {"98.5 SWR3", "TUNER 9850 SWR3"},
+            {"101.4 RADIO 1", "TUNER 10140 RADIO 1"},
+            {"104.6 CLASSIC", "TUNER 10460 CLASSIC"},
+        },
+        {
+            {"88.1 JAZZ FM", "TUNER 8810 JAZZ FM"},
+            {"92.5 ROCK 925", "TUNER 9250 ROCK 925"},
+            {"95.9 RCD 330", "TUNER 9590 RCD 330"},
+            {"99.9 MIX 999", "TUNER 9990 MIX 999"},
+            {"102.1 NEWS", "TUNER 10210 NEWS"},
+            {"107.9 CLASSIC", "TUNER 10790 CLASSIC"},
+        },
     };
+    auto *regionBtn = new QPushButton("Stations: Europe", tunerBox);
+    regionBtn->setObjectName("tunerRegionBtn");
+    regionBtn->setCheckable(true);
+    regionBtn->setToolTip("Europe or North America station set");
+    tunerGrid->addWidget(regionBtn, 0, 0, 1, 3);
+    QVector<QPushButton *> stationBtns;
     for (int i = 0; i < 6; ++i) {
-        auto *b = new QPushButton(stations[i].lbl, tunerBox);
-        connect(b, &QPushButton::clicked, this, [this, c = QString(stations[i].cmd)]() { emit commandRequested(c); });
-        tunerGrid->addWidget(b, i / 3, i % 3);
+        auto *b = new QPushButton(stationSets[0][i].lbl, tunerBox);
+        b->setObjectName(QString("tunerStation%1").arg(i));
+        b->setProperty("tunerCmd", QString(stationSets[0][i].cmd));
+        connect(b, &QPushButton::clicked, this, [this, b]() { emit commandRequested(b->property("tunerCmd").toString()); });
+        tunerGrid->addWidget(b, 1 + i / 3, i % 3);
+        stationBtns.append(b);
     }
+    connect(regionBtn, &QPushButton::toggled, this, [regionBtn, stationBtns](bool na) {
+        regionBtn->setText(na ? "Stations: North America" : "Stations: Europe");
+        for (int i = 0; i < 6; ++i) {
+            stationBtns[i]->setText(stationSets[na ? 1 : 0][i].lbl);
+            stationBtns[i]->setProperty("tunerCmd", QString(stationSets[na ? 1 : 0][i].cmd));
+        }
+    });
     rightCol->addWidget(tunerBox);
 
     auto *hwBox = new QGroupBox("Hardware Inputs & Security (VIP)", this);

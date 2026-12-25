@@ -57,6 +57,23 @@ void BezelButton::cancelHold() {
     }
 }
 
+void BezelButton::pressDown() {
+    if (m_state != HoldState::Idle) return;
+    m_state = HoldState::Latched;
+    m_elapsed.start();
+    m_repaintTimer.start();
+    emit keyPressed(m_keyName);
+    update();
+}
+
+void BezelButton::releaseUp() {
+    if (m_state == HoldState::Latched) finishHold();
+}
+
+void BezelButton::toggleLatch() {
+    if (m_state == HoldState::Idle) pressDown(); else finishHold();
+}
+
 void BezelButton::finishHold() {
     if (m_state == HoldState::Idle) return;
     m_state = HoldState::Idle;
@@ -68,8 +85,14 @@ void BezelButton::finishHold() {
 }
 
 void BezelButton::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::MiddleButton ||
+        (event->button() == Qt::LeftButton && (event->modifiers() & Qt::ShiftModifier))) {
+        toggleLatch();                      // stays down until clicked again
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
-        if (m_state == HoldState::ScriptedHold) {
+        if (m_state == HoldState::ScriptedHold || m_state == HoldState::Latched) {
             // Left click cancels active scripted hold cleanly without re-pressing
             finishHold();
             event->accept();
