@@ -369,6 +369,23 @@ private slots:
         QCOMPARE(sent.last(), QString("TUNER 8810 JAZZ FM"));
         last->click();
         QCOMPARE(sent.last(), QString("TUNER 10790 CLASSIC"));
+        // the station that rewrites its name: a new frame every interval, until another is tuned
+        auto *song = tab.findChild<QPushButton *>("tunerStation3");
+        auto *ps = tab.findChild<QTimer *>("tunerPsTimer");
+        QVERIFY(song && ps);
+        ps->setInterval(20);
+        song->click();
+        QCOMPARE(sent.last(), QString("TUNER 9990 MIX 999"));
+        QVERIFY(ps->isActive());
+        const int from = sent.size();
+        QTRY_VERIFY_WITH_TIMEOUT(sent.size() >= from + 4, 2000);
+        QCOMPARE(sent.at(from), QString("TUNER 9990 NOW ON"));          // the frames in their order
+        QCOMPARE(sent.at(from + 1), QString("TUNER 9990 MIX 999"));
+        QCOMPARE(sent.at(from + 2), QString("TUNER 9990 THE BAND"));
+        QCOMPARE(sent.at(from + 3), QString("TUNER 9990 A SONG"));
+        last->click();
+        QVERIFY(!ps->isActive());
+        QCOMPARE(sent.last(), QString("TUNER 10790 CLASSIC"));
         region->click();                    // and back
         first->click();
         QCOMPARE(sent.last(), QString("TUNER 8750 VW RADIO"));

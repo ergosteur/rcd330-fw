@@ -5,6 +5,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QSignalBlocker>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QVector>
 
@@ -369,7 +370,7 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
             {"88.1 JAZZ FM", "TUNER 8810 JAZZ FM"},
             {"92.5 ROCK 925", "TUNER 9250 ROCK 925"},
             {"95.9 RCD 330", "TUNER 9590 RCD 330"},
-            {"99.9 MIX 999", "TUNER 9990 MIX 999"},
+            {"99.9 MIX (song)", "TUNER 9990 MIX 999"},
             {"102.1 NEWS", "TUNER 10210 NEWS"},
             {"107.9 CLASSIC", "TUNER 10790 CLASSIC"},
         },
@@ -387,11 +388,31 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
         auto *b = new QPushButton(stationSets[0][i].lbl, tunerBox);
         b->setObjectName(QString("tunerStation%1").arg(i));
         b->setProperty("tunerCmd", QString(stationSets[0][i].cmd));
-        connect(b, &QPushButton::clicked, this, [this, b]() { emit commandRequested(b->property("tunerCmd").toString()); });
         tunerGrid->addWidget(b, i / 3, i % 3);
         stationBtns.append(b);
     }
-    connect(regionBtn, &QPushButton::toggled, this, [regionBtn, stationBtns](bool na) {
+    // "99.9 MIX (song)" of the North American set does what many stations there do: it
+    // rewrites its eight-character name every two seconds to spell out what is playing.
+    auto *psTimer = new QTimer(this);
+    psTimer->setObjectName("tunerPsTimer");
+    psTimer->setInterval(2000);
+    connect(psTimer, &QTimer::timeout, this, [this, psTimer]() {
+        static const char *const frames[] = { "MIX 999", "NOW ON", "MIX 999", "THE BAND", "A SONG", "TITLE", "99.9 FM", "MORE HIT", "S & LESS", "TALK" };
+        const int n = static_cast<int>(sizeof(frames) / sizeof(frames[0]));
+        const int i = (psTimer->property("frame").toInt() + 1) % n;
+        psTimer->setProperty("frame", i);
+        emit commandRequested(QString("TUNER 9990 %1").arg(QLatin1String(frames[i])));
+    });
+    for (QPushButton *b : stationBtns) {
+        connect(b, &QPushButton::clicked, this, [this, b, psTimer]() {
+            const QString cmd = b->property("tunerCmd").toString();
+            emit commandRequested(cmd);
+            psTimer->setProperty("frame", 0);
+            if (cmd == QLatin1String("TUNER 9990 MIX 999")) psTimer->start(); else psTimer->stop();
+        });
+    }
+    connect(regionBtn, &QPushButton::toggled, this, [regionBtn, stationBtns, psTimer](bool na) {
+        psTimer->stop();
         regionBtn->setText(na ? "NA" : "EU");
         for (int i = 0; i < 6; ++i) {
             stationBtns[i]->setText(stationSets[na ? 1 : 0][i].lbl);
