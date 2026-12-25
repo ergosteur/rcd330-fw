@@ -1,4 +1,4 @@
 [submodule "qemu"]
 	path = qemu
-	url = https://github.com/dmaniaa/qemu-rcd330.git
+	url = https://github.com/ergosteur/qemu-rcd330.git
 	branch = rcd330
