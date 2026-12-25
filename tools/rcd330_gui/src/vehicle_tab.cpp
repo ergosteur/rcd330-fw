@@ -374,22 +374,25 @@ VehicleTab::VehicleTab(QWidget *parent) : QWidget(parent) {
             {"107.9 CLASSIC", "TUNER 10790 CLASSIC"},
         },
     };
-    auto *regionBtn = new QPushButton("Stations: Europe", tunerBox);
+    auto *regionBtn = new QPushButton("EU", tunerBox);
     regionBtn->setObjectName("tunerRegionBtn");
     regionBtn->setCheckable(true);
-    regionBtn->setToolTip("Europe or North America station set");
-    tunerGrid->addWidget(regionBtn, 0, 0, 1, 3);
+    regionBtn->setToolTip("Station set: Europe (EU) or North America (NA)");
+    // beside the stations, over both rows: a row of its own squeezed the buttons
+    regionBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    regionBtn->setFixedWidth(44);
+    tunerGrid->addWidget(regionBtn, 0, 3, 2, 1);
     QVector<QPushButton *> stationBtns;
     for (int i = 0; i < 6; ++i) {
         auto *b = new QPushButton(stationSets[0][i].lbl, tunerBox);
         b->setObjectName(QString("tunerStation%1").arg(i));
         b->setProperty("tunerCmd", QString(stationSets[0][i].cmd));
         connect(b, &QPushButton::clicked, this, [this, b]() { emit commandRequested(b->property("tunerCmd").toString()); });
-        tunerGrid->addWidget(b, 1 + i / 3, i % 3);
+        tunerGrid->addWidget(b, i / 3, i % 3);
         stationBtns.append(b);
     }
     connect(regionBtn, &QPushButton::toggled, this, [regionBtn, stationBtns](bool na) {
-        regionBtn->setText(na ? "Stations: North America" : "Stations: Europe");
+        regionBtn->setText(na ? "NA" : "EU");
         for (int i = 0; i < 6; ++i) {
             stationBtns[i]->setText(stationSets[na ? 1 : 0][i].lbl);
             stationBtns[i]->setProperty("tunerCmd", QString(stationSets[na ? 1 : 0][i].cmd));
