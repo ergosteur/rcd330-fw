@@ -110,6 +110,8 @@ hmi_wrap_cpp(HMI_MOC_SOURCES
     display/controls/controlparts/compositeitem.h
     display/controls/controlparts/igdtbutton.h
     display/controls/controlparts/slider.h
+    display/controls/controlparts/vexpandbuttonctrl.h
+    display/controls/controlparts/vigdtexpandsliderctrl.h
     display/controls/controlparts/dynamiclist.h
     display/controls/controlparts/staticlist.h
     display/controls/controlparts/vcompositetextctrl.h
@@ -163,6 +165,23 @@ hmi_wrap_cpp(HMI_MOC_SOURCES
     display/page/phone/vphonecontactupdatepage.h
     display/page/phone/vphonemaindialpage.h
     display/page/phone/vphonemainpage.h
+    display/page/system_setup/vsystemsetupmainpage.h
+    display/page/system_setup/vsystemsetup_languageselectpage.h
+    display/page/system_setup/vsystemsetup_AddSpellerLanpage.h
+    display/page/system_setup/vsystemsetup_screensetuppage.h
+    display/page/system_setup/vsystemsetup_factorysetuppage.h
+    display/page/system_setup/vsystemsetup_systeminforpage.h
+    display/page/system_setup/vsystemsetup_unitspage.h
+    display/page/system_time_calendar/vsystemsetup_time_date_settings.h
+    display/page/system_time_calendar/vsystem_timeadjust.h
+    display/page/system_time_calendar/vsystem_dateadjust.h
+    display/page/system_setup/vsystemsetup_internalversioninforpage.h
+    display/page/system_setup/vsystemsetup_copyrightspage.h
+    display/page/car/vcar_fsg_operate.h
+    display/page/sound/vsoundsetupmain.h
+    display/page/sound/vtonesetuptmb.h
+    display/page/sound/vtonesetupfaderbalance.h
+    display/page/sound/vsoundvolumesetup.h
     display/page/phone/vphonesetupselection.h
     display/page/phone/vphonevoicedialpage.h
     display/page/phone_setup/veditfavoritepage.h
@@ -209,6 +228,8 @@ add_executable(hmi
     control_logic/subsystem/display/pop_page_table.cpp
     control_logic/subsystem/appconnect/vappconnectproxy.cpp
     control_logic/subsystem/audio/vaudioproxy.cpp
+    control_logic/subsystem/audio/audio_queue.cpp
+    control_logic/subsystem/audio/audio_channels.cpp
     control_logic/subsystem/bt/bt_browse.cpp
     control_logic/subsystem/bt/bt_state.cpp
     control_logic/subsystem/bt/vbtproxy.cpp
@@ -228,6 +249,25 @@ add_executable(hmi
     display/page/media/vmedia_setup.cpp
     display/page/phone/vphonedata.cpp
     display/page/phone/vphonemainpage.cpp
+    display/page/sound/vsoundsetupdata.cpp
+    display/page/system_setup/vsystemsetupmainpage.cpp
+    display/page/system_setup/vsystemsetup_languageselectpage.cpp
+    display/page/system_setup/vsystemsetup_AddSpellerLanpage.cpp
+    display/page/system_setup/vsystemsetup_screensetuppage.cpp
+    display/page/system_setup/vsystemsetup_factorysetuppage.cpp
+    display/page/system_setup/vsystemsetup_systeminforpage.cpp
+    display/page/system_setup/vsystemsetup_unitspage.cpp
+    display/page/system_time_calendar/vsystemsetup_time_date_settings.cpp
+    display/page/system_time_calendar/vsystem_timeadjust.cpp
+    display/page/system_time_calendar/vsystem_dateadjust.cpp
+    display/page/system_setup/vsystemsetup_internalversioninforpage.cpp
+    display/page/system_setup/vsystemsetup_copyrightspage.cpp
+    display/page/car/vcar_fsg_operate.cpp
+    display/page/sound/vsoundsetupmain.cpp
+    display/page/sound/vtonesetuptmb.cpp
+    display/page/sound/vtonesetupfaderbalance.cpp
+    display/page/sound/vsoundvolumesetup.cpp
+    display/page/sound/vsoundnormalvolumepopuppage.cpp
     display/page/phone/vphonemaindialpage.cpp
     display/page/phone/vphonecontactpage.cpp
     display/page/phone/vphonecallstackpage.cpp
@@ -310,6 +350,9 @@ add_executable(hmi
     display/controls/controlparts/compositebackground.cpp
     display/controls/controlparts/igdtbutton.cpp
     display/controls/controlparts/slider.cpp
+    display/controls/controlparts/vexpandbuttonctrl.cpp
+    display/controls/controlparts/vigdtexpandsliderctrl.cpp
+    display/controls/controlparts/vigdtlistexpandsliderctrl.cpp
     display/controls/controlparts/dynamiclist.cpp
     display/controls/controlparts/staticlist.cpp
     display/controls/controlparts/vcompositetextctrl.cpp

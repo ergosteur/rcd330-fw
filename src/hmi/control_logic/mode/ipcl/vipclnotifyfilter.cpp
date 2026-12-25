@@ -1,7 +1,7 @@
 // Stock source: control_logic/mode/ipcl/vipclnotifyfilter.cpp
 //
 // The key state machine routes faceplate events to the source filters.
-// VOICE, SETUP, EJECT and the remaining projection/camera paths are staged
+// VOICE, EJECT and the remaining projection/camera paths are staged
 // for later phases.
 #include "control_logic/mode/ipcl/vipclnotifyfilter.h"
 
@@ -289,8 +289,7 @@ uint8_t VIPCLNotifyFilter::NextUsableMediaChannel(uint8_t channel, uint8_t mask)
 // source, No-Media when there is none) as {2, code} for VAudioCmdFilter.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyMedia(const FILTER_MSG& msg) {
     if (m_actions == 0) return msg;
-    // TODO(phase3d): stock first restarts the source timer (VControlTask
-    // 0x00030728, 1000 ms; HMISourceTimeSlot is not ported).
+    m_actions->StartHMISourceTimer(1000);
     const int state = msg.para[3];
     const int mode = m_actions->GetAudioMode();
     const uint8_t prev = static_cast<uint8_t>(m_actions->GetPrevAudioMode());
@@ -322,7 +321,7 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyMedia(const FILTER_MSG& msg) {
         if (screen != 0x52 && screen != 0xff) {
             const bool media_below = m_actions->GetBaseScreen() == 0x52;
             if (!media_below || m_actions->IsScreenCovered(0x52)) {
-                // TODO(phase3d): when 0x52 is covered stock also closes the
+                // TODO(phase3g): when 0x52 is covered stock also closes the
                 // screens above it (0x003ae7f0) before InsertPage.
                 m_actions->InsertPage(2);
                 // TODO(phase3j): camera close (0x0004bdb4 / 0x0004c8b0).
@@ -330,11 +329,12 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyMedia(const FILTER_MSG& msg) {
             }
         }
     }
-    // TODO(phase3d): region 2 also falls back from No-Media to the
-    // VAudioProxy +0x4c channel when its device has an error.
+    const int last = m_actions->GetLastMediaChannel();
+    const bool retry = mode == kMediaChannelNone && m_actions->GetRegionMode() == kRegionMode2 &&
+                       (last == 5 || last == 6 || last == 7) && m_actions->MediaChannelHasError(last);
     const int region = m_actions->GetRegionMode();
     uint8_t channel = 0;
-    if (!media_mode) {
+    if (!media_mode && !retry) {
         // Outside region 2 (and from No-Media in region 2) the last media
         // source when usable, else the first usable one.
         const bool try_prev = region != kRegionMode2 || mode != kMediaChannelNone;
@@ -350,7 +350,7 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyMedia(const FILTER_MSG& msg) {
             channel = kMediaChannelNone;
         }
     } else {
-        channel = NextUsableMediaChannel(static_cast<uint8_t>(mode), mask);
+        channel = NextUsableMediaChannel(static_cast<uint8_t>(retry ? last : mode), mask);
         if (channel == 0) return msg;
     }
     // Table 0x003ee968: audio channel -> VAudioCmdFilter source code.
@@ -398,9 +398,22 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyVoice(const FILTER_MSG& msg) {
 }
 
 // 0x00042088 VIPCLNotifyFilter::HandleLPCLHardKeySet
-// TODO(phase3): setup pages.
 FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeySet(const FILTER_MSG& msg) {
-    return Phase3Key(msg, "HandleLPCLHardKeySet");
+    IFilterActions& act = *m_actions;
+    const int state = msg.para[3];
+    if (act.IsScreenShown(0x4f) && act.IsBrowsePlayModeTimerActive()) return msg;
+    if (state != kKeyShortRelease && state != kKeyLongRelease && state != 7 && state != 9)
+        return msg;
+    if (!act.IsHMIOn() && !act.IsTempProtect()) act.SetKeyWakeFlag();
+    const int mode = act.GetAudioMode();
+    if (act.GetBtCallState(0) == 5 || act.GetBtCallState(1) == 5) {
+        if (act.GetMainPage() != 4) act.ClosePopPage(0x2f);
+        if (mode == 0xe || mode == 0x11 || mode == 9) act.RemoveAudioMode(mode);
+    }
+    // DEVIATION: forward extended presses to the stock engineering page IDs.
+    // The page manager ignores these until engineering mode is available.
+    act.InsertPage(state == 7 ? 0x11 : state == 9 ? 0x0d : 0x0b);
+    return msg;
 }
 
 // 0x00041374 VIPCLNotifyFilter::HandleLPCLHardKeyEject
@@ -449,7 +462,7 @@ FILTER_MSG VIPCLNotifyFilter::HandleLPCLHardKeyRadio(const FILTER_MSG& msg) {
         return msg;
     }
 
-    // TODO(phase3): stock restarts the source timer (0x00030728, 1000 ms).
+    m_actions->StartHMISourceTimer(1000);
     const int mode = act->GetAudioMode();
     const int band = act->GetTunerBand();
     const int tuner_state = act->GetTunerState();

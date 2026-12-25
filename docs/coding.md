@@ -1,8 +1,8 @@
 # VW RCD 330 Headunit Coding & Feature Manager Specification
 
-Technical reference for **VW Long Coding (`DID 0x0600`)**, **Feature Manager (`FEATURE_MANAGER_PSS_BLK.pss`)**, **early-boot INI coding (`/pss1/stdplus.ini`)**, **VRM platform/brand identity**, and **runtime VIP ↔ Linux coding IPC** on the Noname/Visteon RCD 330 (`6RD 035 187 B/C/E/F`, `5624_vw` & `5606_skoda`). The byte tables below describe the **PQ 7-byte** coding; the **MQB 25-byte** coding of `5532` / `8.5.9.9` is summarized in §3.0.
+This guide covers **VW Long Coding (`DID 0x0600`)**, **Feature Manager (`FEATURE_MANAGER_PSS_BLK.pss`)**, **early-boot INI coding (`/pss1/stdplus.ini`)** and **VRM platform/brand identity**. It also describes **runtime VIP ↔ Linux coding IPC** on the Noname/Visteon RCD 330 (`6RD 035 187 B/C/E/F`, `5624_vw` & `5606_skoda`). The byte tables below describe the **PQ 7-byte** coding. Section 3.0 summarizes the **MQB 25-byte** coding for `5532` / `8.5.9.9`.
 
-All byte offsets, bitmasks, CRC parameters, validation rules, adaptation channels, and IPC routes below are verified directly against the Ghidra 12.2 decompilation archives in [docs/decompiled/](decompiled/README.md) — covering **both** the **Renesas RH850 VIP firmware** ([docs/decompiled/5624/vip/](decompiled/5624/vip/README.md), `vipImage.bin`, `2,824` functions) **and** Linux userspace (`opt/diag`, `opt/pss`, `opt/pwr_agent`, `opt/vgw`, `opt/hmi`, `opt/bt`, `opt/camera`, `opt/exlap`, `opt/connect_mgr`, `opt/sysupdate`, `opt/audio_proc`).
+We checked all byte offsets, bitmasks, CRC parameters, validation rules, adaptation channels and IPC routes against the Ghidra 12.2 archives in [docs/decompiled/](decompiled/README.md). These archives cover **both** the **Renesas RH850 VIP firmware** ([docs/decompiled/5624/vip/](decompiled/5624/vip/README.md), `vipImage.bin`, `2,824` functions) **and** Linux userspace (`opt/diag`, `opt/pss`, `opt/pwr_agent`, `opt/vgw`, `opt/hmi`, `opt/bt`, `opt/camera`, `opt/exlap`, `opt/connect_mgr`, `opt/sysupdate`, `opt/audio_proc`).
 
 > **Official Visteon `SW5515` (`7.4.8.2`) Diagnostics & QA Reference:** For all `162` official UDS / FDIAG DIDs (`fdiag_*`), MQB `0B3C`/`0B3D`/`0B5B` adaptation datasets, and SAFE anti-theft assembly-line unlock (`RRE`+`LRE`, `50`-unlock cap) / factory-reset defaults, see [r340-analysis/diagnostics-coding-and-uds.md](r340-analysis/diagnostics-coding-and-uds.md) and [r340-analysis/behavioral-specs-and-qa.md](r340-analysis/behavioral-specs-and-qa.md).
 
@@ -228,6 +228,10 @@ On PQ, VCDS `Adaptation-10` uses KWP2000 routines (`0xB8`/`0xB9`/`0xBA`/`0xBB`) 
 3. Linux `opt/diag` (`Diag_Handle_VIP_Request` `0xabc8`, PQ `cls6` table `@0x14124`) dispatches `actionId=7` to `Diag_Eng_Mode_Notify` ([`0xb1e8`](decompiled/5624/services/diag/functions/0xb1e8.c)) → broadcasts `VMF(0xA1, 0x0A, [1])`.
 4. `opt/hmi` `VDiagProxy::RecieveVmfMsg` ([`0x1fe10c`](decompiled/5624/hmi/functions/0x1fe10c.c)) stores `1` at `VDiagProxy+0xe` (getter `0x1fce4c`).
 5. `VIPCLNotifyFilter::HandleLPCLHardKeySet` ([`0x42088`](decompiled/5624/hmi/functions/0x42088.c)) opens Engineering Testmode (`page 0x0D`) when **SETUP** reports `IPCL_HARDKEY_BH_ULTRALONG_PRESS` (`para[3] == 9`) **and** `VDiagProxy+0xe == 1`. With Channel 50 = `0`, the ultra-long SETUP press is ignored.
+
+In the emulator, enable **Dev / Eng Menu (Ch 50)** and apply the coding. Right-click **SETUP** and select **Ultra-Long Hold (12 s)**. The 5624 HMI displays page 57.
+
+PQ automatic language selection starts with English in both copies of setup block `0x4B`. Without this block, HMI `0x1c5a90` can read the default Chinese region before AppConnect receives coding. Explicit language settings take precedence.
 
 #### MQB Adaptation Notify Table (`opt/diag` `Diag_Adaption_Notify` [`0x13544`](decompiled/5624/services/diag/functions/0x13544.c))
 

@@ -310,9 +310,12 @@ bool DecodeBapEnvStatus(const uint8_t* data, uint16_t len, BapExtTemp* out) {
 // Body of 0x00049f24 (VAudioProxy::RecieveVmfMsg), case 4.
 AudioMuteMediaReaction DecideAudioMuteMediaReaction(bool prev_muted, uint8_t prev_mute_p2, uint8_t hmi_mute,
                                                     uint8_t mute, uint8_t audio_mode, uint16_t volume,
-                                                    uint8_t ipod_status, bool pause_mute_flag) {
+                                                    uint8_t ipod_status, bool pause_mute_flag, uint8_t secondary) {
     AudioMuteMediaReaction r = {-1, false};
-    if (hmi_mute == 0) {
+    if (secondary == 8 && (audio_mode == 9 || audio_mode == 14 || audio_mode == 17)) {
+        if (!prev_muted && !hmi_mute && mute <= 1 && mute != prev_mute_p2)
+            r.set_play_mode = mute ? 0 : 1;
+    } else if (hmi_mute == 0) {
         if (prev_muted) r.set_play_mode = 1;
     } else if (hmi_mute == 1 && !prev_muted) {
         r.set_play_mode = 0;
@@ -360,7 +363,8 @@ uint8_t ScreenForPage(int page_id) {
 
 const uint8_t kPhase2PageScreens[] = {0x00, 0xf9, 0x04, 0x03, 0xfa, 0xfb, 0xfc, 0xfd, 0xf8, 0xdd, 0x52, 0x4f, 0x53, 0x50, 0x51, 0x77, 0x7f, 0xb5, 0xc8, 0xc9, 0xca, 0xcb, 0xcc,
     0x05, 0x06, 0x07, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
-    0x6c, 0x7a, 0x8d, 0x8e, 0x8f, 0x92, 0xac, 0xaf, 0xb0, 0xb9, 0xbd, 0xf5};
+    0x6c, 0x7a, 0x8d, 0x8e, 0x8f, 0x92, 0xac, 0xaf, 0xb0, 0xb9, 0xbd, 0xf5,
+    0xee, 0xed, 0xe9, 0xef, 0xeb, 0xf0, 0xf1, 0xf2, 0xf3, 0xe7, 0xec, 0xea, 0x0c, 0xde, 0xe6, 0xf6, 0xf7, 0xfe};
 
 bool ScreenHasPhase2Page(uint8_t scr_id) {
     for (unsigned i = 0; i < sizeof(kPhase2PageScreens); ++i) {
@@ -480,6 +484,20 @@ bool RegionToLanguage(uint8_t region, int region_mode, uint8_t country, int* lan
     return true;
 }
 
+// Part of 0x000508f0. Name is ours.
+uint8_t BapLanguageCode(int lang, int region_mode, uint8_t platform) {
+    const uint8_t codes[] = {2, 0x17, 0x1a, 0x10, 0x14};
+    if (platform != 2 || lang < 0 || lang > 4 || (lang >= 2 && region_mode != 2)) return 0;
+    return codes[lang];
+}
+
+// Part of 0x000b9970. Unlike initial selection, domestic country updates
+// recognize only 2 (English) and 9 (Chinese).
+bool VehicleLanguageChanged(int region, int mode, uint8_t valid, uint8_t country, int current, int* lang) {
+    if (region != 0xff || valid != 1 || (mode != 2 && country != 2 && country != 9)) return false;
+    return RegionToLanguage(0xff, mode, country, lang) && *lang != current;
+}
+
 // Ours (no stock counterpart; see kPssStatusNotReady).
 bool ShouldRetrySetupRead(uint8_t status, int retries_done) {
     return status == kPssStatusNotReady && retries_done < kSetupReadMaxRetries;
@@ -515,6 +533,83 @@ SetupReadRetryStep OnSetupReadReply(SetupReadRetryState* state, uint8_t status) 
 }
 
 const uint8_t kPssReadSystemSetupMsg[10] = {0x8c, 0x00, 0x00, 0x06, 0x72, 0x4b, 0x00, 0x00, 0x00, 0x14};
+
+bool IsCompleteSetupReply(const uint8_t* data, uint16_t len) {
+    return data && len == kSetupReplyBytes && data[0] == kPssBlkSystemSetupNew && data[1] == 0 &&
+           data[3] == 0 && data[4] == 0 && data[5] == 0 && data[6] == 20;
+}
+
+// Stock 0x001c3b18 serializes all setup fields. Preserve the client tag and
+// every other byte from opt/pss, including flags without recreated getters.
+bool BuildPssWriteTouchTone(const uint8_t* data, uint16_t len, bool enabled, uint8_t (&out)[kSetupWriteBytes]) {
+    return BuildPssSetupWrite(data, len, kSetupTouchTone, enabled, out);
+}
+
+// Stock factory row numbers include the section headers at 0 and 2.
+// DEVIATION: without projection teardown, refuse a reset during an active connection.
+bool FactoryResetAvailable(int row, bool phone_available, bool calling, bool app_available, bool connected) {
+    switch (row) {
+    case 1: return !calling && !connected;
+    case 3: case 4: case 5: case 6: return true;
+    case 7: return phone_available && !calling;
+    case 8: return app_available && !connected;
+    default: return false;
+    }
+}
+
+// Fixed messages from 0x0005ef8c, 0x000495f8, 0x001c360c, 0x00201198,
+// Stock 0x001c5064 and 0x00347d20. A reset clears all ten preference records.
+const uint8_t kFactoryMedia[4] = {0x71, 4, 0, 0};
+const uint8_t kFactorySound[6] = {0x3e, 0, 0, 2, 0x16, 0};
+const uint8_t kFactoryPhone[4] = {0x71, 7, 0, 0};
+const uint8_t kFactoryBtName[51] = {0x8c, 1, 0, 47, 0x72, 0x0b, 0, 0, 0, 0, 40};
+const uint8_t kFactoryRadioName[13] = {0x22, 0x3e, 0, 9, 8, 'V', 'W', ' ', 'R', 'a', 'd', 'i', 'o'};
+const uint8_t kFactoryPreferList[731] = {0x8c, 1, 2, 0xd7, 0x72, 0x5b, 0, 0, 0, 2, 0xd0};
+const uint8_t kFactoryCmList[514] = {0x82, 9, 1, 0xfe};
+
+bool FailedSetupWrite(uint8_t sub, const uint8_t* data, uint16_t len) {
+    return sub == 0xca && data && len >= 2 && data[0] == kPssBlkSystemSetupNew &&
+           data[1] < 10 && ((1u << data[1]) & 0x3ea) != 0;
+}
+
+bool ValidSetupField(SetupField field, uint8_t value) {
+    switch (field) {
+    case kSetupBrightness: return value <= 4;
+    case kSetupActive:
+    case kSetupPhoneFlag:
+    case kSetupAppFlag:
+    case kSetupKeyboard:
+    case kSetupClock:
+    case kSetupTouchTone: return value <= 1;
+    case kSetupRegion: return value <= 4 || value == 0xff;
+    default: return false;
+    }
+}
+
+bool BuildPssSetupWrite(const uint8_t* data, uint16_t len, SetupField field, uint8_t value,
+                        uint8_t (&out)[kSetupWriteBytes]) {
+    if (!IsCompleteSetupReply(data, len) || !ValidSetupField(field, value)) return false;
+    out[0] = 0x8c;
+    out[1] = 1;
+    out[2] = 0;
+    out[3] = kSetupReplyBytes;
+    out[4] = 0x72;
+    out[5] = kPssBlkSystemSetupNew;
+    memcpy(out + 6, data + 2, kSetupReplyBytes - 2);
+    out[4 + field] = value;
+    return true;
+}
+
+bool DecodeExlapReply(const uint8_t* data, uint16_t len, bool* enabled) {
+    if (!enabled || !data || len < 2 || data[0] != 0x60) return false;
+    if (ClassifyPssReadStatus(data[1]) == kPssReadFailed) {
+        *enabled = true;
+        return true;
+    }
+    if (data[1] || len != 8 || data[3] || data[4] || data[5] || data[6] != 1) return false;
+    *enabled = data[7] == 1;
+    return true;
+}
 
 const uint8_t kPssReadMediaSubfolderMsg[10] = {0x8c, 0x00, 0x00, 0x06, 0x72, 0x4f, 0x00, 0x00, 0x00, 0x01};
 
@@ -592,4 +687,88 @@ bool DecodeAmfmMsg(const uint8_t* data, uint16_t len, uint8_t proxy_state, uint8
         NormalizeTunerPs(out + kAmfmStatusPs);
     }
     return true;
+}
+
+// Scalar cases of VAudioProxy::RecieveVmfMsg (0x00049f24).
+bool DecodeAudioSetting(const uint8_t* data, uint16_t len, AudioSettings* settings) {
+    if (!data || !settings || len < 2) return false;
+    int value = data[1];
+    switch (data[0]) {
+    case 2: case 3: case 6:
+    case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+    case 0x10: case 0x11: case 0x12: case 0x13:
+        break;
+    case 7: case 8: case 9:
+        if (value > 2) value = 0;
+        break;
+    case 0x15:
+        if (len < 4) return false;
+        value = (value << 16) | (data[2] << 8) | data[3];
+        break;
+    case 0x19:
+        if (len < 3) return false;
+        settings->value[0x1c] = data[2];
+        break;
+    default:
+        return false;
+    }
+    settings->value[data[0]] = value;
+    return true;
+}
+
+// The stock slider requests carry operation (4 = set absolute), then value.
+// Geometry uses the Visteon AUDIO_AM_GEOMETRY_CONTROL_REQUEST contract.
+uint8_t BuildAudioRequest(uint8_t selector, uint8_t value, uint8_t operation, uint8_t (&msg)[8]) {
+    msg[0] = 0x3e;
+    msg[1] = msg[2] = 0;
+    msg[3] = 4;
+    msg[4] = selector;
+    msg[5] = 0x3f;
+    msg[6] = operation;
+    msg[7] = value;
+    switch (selector) {
+    case 0: case 2: case 3: case 6: case 0x0b: case 0x0c:
+    case 0x0e: case 0x0f: case 0x10: case 0x1c:
+        break;
+    case 4: case 0x12:
+        msg[6] = value;
+        msg[7] = selector == 4 ? 0 : 1;
+        break;
+    case 7: case 8: case 9: case 10: case 0x0d: case 0x11: case 0x15:
+        msg[3] = 3;
+        msg[6] = value;
+        break;
+    case 0x16: case 0x19:
+        msg[3] = 2;
+        if (selector == 0x16) msg[5] = 0;
+        break;
+    case 0x17:
+        // DEVIATION: 0x49290 passes 7 to SendVmfMsg for an 8-byte
+        // buffer. Include the requested selector to satisfy PackMsg.
+        msg[6] = 1;
+        msg[7] = 4;
+        break;
+    default:
+        return 0;
+    }
+    return msg[3] + 4;
+}
+
+bool AudioClickEnabled(bool touch_tone, uint8_t hmi_run) {
+    return touch_tone && hmi_run == 1;
+}
+
+// 0x00049f24, LAB_0004a798. Latch each edge even when a resume is inhibited.
+AudioVolumeAction AudioVolumeTransition(uint8_t channel, uint8_t volume, uint8_t play_mode,
+                                       uint8_t mute, bool pause_mute, uint8_t* resumed, bool* paused) {
+    if (!((channel >= 1 && channel <= 8) || (channel >= 10 && channel <= 12))) return kAudioNoAction;
+    const bool seeking = play_mode == 0x60 || play_mode == 0x70;
+    AudioVolumeAction action = kAudioNoAction;
+    if (!volume && !*paused)
+        action = channel == 6 && seeking ? kAudioReleaseIpod : kAudioPause;
+    if (volume && !*resumed && (channel == 8 || !seeking) && (!mute || (mute == 1 && pause_mute)))
+        action = kAudioResume;
+    *paused = !volume;
+    *resumed = volume != 0;
+    return action;
 }

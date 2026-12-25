@@ -7,6 +7,8 @@
 #include "control_logic/subsystem/display/vdisplayproxy.h"
 
 #include <string.h>
+#include "display/vdisplaytask.h"
+#include "control_logic/subsystem/media/vmediaproxy.h"
 
 #include "control_logic/subsystem/amfm/vamfmproxy.h"
 #include "control_logic/subsystem/appconnect/vappconnectproxy.h"
@@ -14,6 +16,7 @@
 #include "control_logic/subsystem/bap/vbapproxy.h"
 #include "control_logic/subsystem/power/vpowerproxy.h"
 #include "control_logic/subsystem/proxy_decoders.h"
+#include "control_logic/subsystem/pss/vpssproxy.h"
 #include "control_logic/vcontroltask.h"
 #include "display/igdt/extend/igdt_wrapper.h"
 #include "service/osal/osal_api.h"
@@ -67,13 +70,14 @@ VDisplayProxy::VDisplayProxy()
       m_cur_display_page(0),
       m_main_page(0),
       m_prev_main_page(0),
-      m_popup_owner(0),
+      m_screen_off(0),
       m_region(0),
       m_language(0),
       m_backlight_timer(0),
       m_pending_popup(0),
       m_media_play_context(0),
       m_igdt_shown(0),
+      m_touch_tone(true),
       m_logged_phase3_page(false),
       m_logged_page_fallback(false) {
     // TODO(phase3): popup timer queue (+0x08), the 10-entry popup stack
@@ -100,7 +104,7 @@ void VDisplayProxy::Init() {
     m_state = 2;
     // TODO(phase3): popup timer setup (0x00037680, 0x00038248 x10), the
     // pop-page vectors (+0xc4, +0xcc) and 0x001cd104.
-    m_popup_owner = 0;
+    m_screen_off = 0;
     m_language = 1;
     m_pending_popup = kPopPageCount;
     m_igdt_shown = 0;
@@ -235,7 +239,7 @@ void VDisplayProxy::PushPage(uint8_t scr_id) {
 // 0x00053020 VDisplayProxy::ForceShowScreen
 // Name is ours.
 void VDisplayProxy::ForceShowScreen(uint8_t scr_id) {
-    // TODO(phase3d): region-2 BAP climate popup (scr_id == 0x1f).
+    // TODO(phase3f): region-2 BAP climate popup (scr_id == 0x1f).
     EmitForceShow(scr_id);
     if (scr_id >= 0x54 && scr_id <= 0x57) {
         m_main_page = kPageMirrorLink;
@@ -244,7 +248,7 @@ void VDisplayProxy::ForceShowScreen(uint8_t scr_id) {
 }
 
 // 0x00050ce0 VDisplayProxy::GetTopPopPage
-// Name is ours. TODO(phase3d): walk the 10-entry popup priority stack (+0x64);
+// Name is ours. TODO(phase3g): walk the 10-entry popup priority stack (+0x64);
 // for now returns the first active popup slot (covers 0x78 auto-store).
 uint8_t VDisplayProxy::GetTopPopPage() const {
     for (int i = 0; i < kPopPageCount; ++i) {
@@ -256,9 +260,10 @@ uint8_t VDisplayProxy::GetTopPopPage() const {
 }
 
 // 0x00053d94 VDisplayProxy::ShowPopPage
-// Name is ours. TODO(phase3d): priority arbitration (0x00050ffc), popup timer
+// Name is ours. TODO(phase3g): priority arbitration (0x00050ffc), popup timer
 // table (0x00967a74), RVC/camera/BAP special cases and the 10-entry stack.
 void VDisplayProxy::ShowPopPage(uint8_t pop_id) {
+    if (pop_id == 0x88 && VAudioProxy::Instance()->GetVolumeFocus()) return;
     if (pop_id >= kPopPageCount || pop_id == 0x9b) {
         return;
     }
@@ -278,8 +283,6 @@ void VDisplayProxy::ShowPopPage(uint8_t pop_id) {
 }
 
 // 0x00054c50 VDisplayProxy::PopupTimeOutTick
-// Name is ours. TODO(phase3d): the backlight-delay countdown (+0x50) that
-// follows the popup loop.
 void VDisplayProxy::PopupTimeOutTick() {
     for (int i = 0; i < kPopPageCount; ++i) {
         if (m_pop_state[i] != kPopShown) continue;
@@ -287,6 +290,22 @@ void VDisplayProxy::PopupTimeOutTick() {
             ClosePage(static_cast<uint8_t>(i));
         }
     }
+    if (ScreenOffTick(m_backlight_timer) && m_screen_off)
+        VPowerProxy::Instance()->SetBacklightOnOFF(0);
+}
+
+// 0x00050764 VDisplayProxy::ScreenOffEnabled
+bool VDisplayProxy::ScreenOffEnabled() const { return m_screen_off != 0; }
+
+// 0x00050c50 VDisplayProxy::SetScreenOff
+void VDisplayProxy::SetScreenOff(bool enabled) {
+    m_screen_off = enabled;
+    UpdateBacklight();
+}
+
+// 0x00050c58 VDisplayProxy::ClearBacklightTimer
+void VDisplayProxy::ClearBacklightTimer() {
+    m_backlight_timer = 0;
 }
 
 // 0x00050c64 VDisplayProxy::ResetPopTimer
@@ -341,23 +360,28 @@ void VDisplayProxy::ForceClosePage(uint8_t pop_id) {
 // With 0x000505fc inlined: the main page of the removed source falls back to
 // the previous main page (CarPlay / Android Auto pages fall back to the
 // tuner), or the previous main page is forgotten.
-// TODO(phase3d): stock keeps the media page when the queued secondary source
-// (VAudioProxy 0x00047128) is still a media source, and finishes with
-// VAudioProxy 0x00047810; both need the audio priority queue.
 void VDisplayProxy::RemoveMainPage(int audio_src) {
     DISPLAY_LOG("RemoveMainPage", 0x502, " ==== HMI ==== INFO: VDisplayProxy::RemoveMainPage %d", audio_src);
     // Table 0x003f3a14 (audio source 1..13 -> main page, 0 = none).
     static const int kMainPageOfSource[13] = {1, 1, 2, 2, 2, 2, 2, 2, 0, 5, 6, 7, 10};
     if (audio_src < 1 || audio_src > 13 || kMainPageOfSource[audio_src - 1] == 0) return;
     const int page = kMainPageOfSource[audio_src - 1];
-    if (m_main_page == page) {
+    VAudioProxy* audio = VAudioProxy::Instance();
+    VMediaProxy* media = VMediaProxy::Instance();
+    // Stock 0x00047278 resolves announcement and no-media modes through the queue.
+    const uint8_t mode = audio->GetAudioMode();
+    const uint8_t source = mode == 9 || mode == 14 || mode == 17 ? audio->GetSecondaryAudioChannel() : mode;
+    if (m_main_page == page && !(page == 2 && media->IsMediaSource(source))) {
         int next = m_prev_main_page;
         if (next == 3 || next == 4) next = 1;
         m_main_page = next;
         m_prev_main_page = 1;
-    } else if (page == m_prev_main_page) {
+    } else if (page == m_prev_main_page &&
+               !(page == 2 && media->IsMediaSource(audio->GetSecondaryAudioChannel()) &&
+                 (mode == 11 || mode == 12))) {
         m_prev_main_page = 1;
     }
+    audio->OnSaveAudioModeToVIP();
 }
 
 // 0x000515f8 VDisplayProxy::RemovePage
@@ -395,33 +419,34 @@ int VDisplayProxy::GetRegion() const {
 // 0x000509b0 VDisplayProxy::SetRegion
 // Name is ours.
 void VDisplayProxy::SetRegion(int region) {
-    m_region = region;
     int lang = 0;
     if (region < 0 || region > 0xff ||
         !RegionToLanguage(static_cast<uint8_t>(region), VAppConnectProxy::Instance()->GetRegionMode(),
                           VBAPProxy::Instance()->GetVehicleCountry(), &lang)) {
         return;
     }
+    m_region = region;
     SetLanguage(lang);
 }
 
 // 0x000508f0 VDisplayProxy::SetLanguage
 // Name is ours.
 void VDisplayProxy::SetLanguage(int lang) {
+    if (lang < 0 || lang > 4) return;
     m_language = lang;
-    hmi_wrapper_igdt_set_lang(lang & 0xff);
-    // TODO(phase3): on platform 2 stock also sends the language's units to
-    // the vehicle (0x000b2c00 per language).
-    // TODO(phase3): on every platform stock then posts the language change
-    // to VDisplayTask (0x000500b8 with {0xe, 2, 1, lang} -> 0x000633a4 ->
-    // 0x00065454); not ported.
+    hmi_wrapper_igdt_set_lang(lang);
+    const uint8_t code = BapLanguageCode(lang, VAppConnectProxy::Instance()->GetRegionMode(),
+                                         VPowerProxy::Instance()->GetPlatformType());
+    if (code) VBAPProxy::Instance()->OnSetBAPSetLanguage(code);
+    if (VDisplayTask* display = VDisplayTask::Instance()) display->PostLanguageMsg(lang);
 }
 
 // 0x00050abc VDisplayProxy::ApplyRegion
 // Name is ours.
 void VDisplayProxy::ApplyRegion(int region) {
+    if ((region < 0 || region > 4) && region != 0xff) return;
     SetRegion(region);
-    // TODO(phase3): VPSSProxy 0x001c3b18 writes the setup block back to PSS.
+    VPSSProxy::Instance()->SetSetupField(kSetupRegion, region);
 }
 
 // 0x00050598 VDisplayProxy::GetMainPage
@@ -443,7 +468,7 @@ void VDisplayProxy::SetMainPageId(int page_id) {
         // TODO(phase3): leaving MirrorLink resets its state (0x001af954,
         // 0x001af964).
     }
-    // TODO(phase3): VAudioProxy::OnSaveAudioModeToVIP (0x00047810).
+    VAudioProxy::Instance()->OnSaveAudioModeToVIP();
 }
 
 // 0x00050058 VDisplayProxy::GetPopPageState
@@ -467,7 +492,7 @@ void VDisplayProxy::UpdateBacklight() {
         m_backlight_timer = 0;
         return;
     }
-    if (m_popup_owner == 0) {
+    if (m_screen_off == 0) {
         m_backlight_timer = 0;
         if (power->GetRemoteWakeFlag() != 0) {
             power->RestoreBacklight();
@@ -581,4 +606,27 @@ unsigned VDisplayProxy::ReleasePopupHardKey(int key, const IPageQuery& pages) {
     in.page_67_shown = pages.IsScreenShown(0x67);
     if (!PopupKeyPasses(in)) return 0;
     return hmi_wrapper_igdt_release_key(static_cast<uint8_t>(key)) ? 1u : 0u;
+}
+
+// 0x000502b0 VDisplayProxy::NotifyMuteIcon
+void VDisplayProxy::NotifyMuteIcon(uint8_t mute) {
+    VDisplayTask* display = VDisplayTask::Instance();
+    if (display) display->PostAudioSubsystemMsg(1, mute, &mute, 0);
+}
+
+// 0x000505a0 VDisplayProxy::GetSecondaryPage
+int VDisplayProxy::GetSecondaryPage() const { return m_prev_main_page; }
+
+// 0x00050844 VDisplayProxy::GetTouchTone
+bool VDisplayProxy::GetTouchTone() const { return __sync_fetch_and_add(&m_touch_tone, 0) != 0; }
+
+// 0x0005083c VDisplayProxy::RestoreTouchTone
+void VDisplayProxy::RestoreTouchTone(bool enabled) {
+    __sync_lock_test_and_set(&m_touch_tone, enabled);
+}
+
+// 0x00050828 VDisplayProxy::SetTouchTone
+void VDisplayProxy::SetTouchTone(bool enabled) {
+    RestoreTouchTone(enabled);
+    VPSSProxy::Instance()->OnSendPSSWriteSystemSetupStatusRequest();
 }

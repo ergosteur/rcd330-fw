@@ -9,6 +9,7 @@
 #define RCD330_HMI_CONTROL_LOGIC_SUBSYSTEM_POWER_VPOWERPROXY_H
 
 #include <stdint.h>
+#include <QtCore/QMutex>
 
 #include "service/utility/vbaseproxy.h"
 
@@ -31,6 +32,7 @@ public:
     static VPowerProxy* Instance();
 
     void Init();
+    void VIPKeyControl(uint8_t key);
     // NULL restores the default no-op sink.
     void SetPowerNotifySink(IPowerNotifySink* sink);
 
@@ -44,7 +46,16 @@ public:
     // Picks the page to show again after power-up (stock RecoverSetupMainPage).
     void RecoverSetupMainPage();
 
+    struct Versions {
+        char part[12], hardware[4], software[2][11];
+        uint8_t ap[4], vip[4], bluetooth[2];
+    };
+    Versions GetVersions() const;
+    void onSendGetVersionInfo();
     uint8_t GetPlatformType() const;
+    uint8_t GetPlatformSub() const;
+    uint8_t GetVehicleModel() const;
+    void SetVehicleCoding(uint8_t coding);
     // +0x65: the VIP ACC status (0 off). Name is ours.
     bool IsAccOn() const;
     // +0x9c: group 0x0c sub 0x12 data[0]; bit 0 = Bluetooth coded. Name is
@@ -57,6 +68,7 @@ public:
     void SetRvcCoded(uint8_t coded);
     void SetStartupDone(uint8_t state);
     uint8_t GetAuxMode() const;
+    bool HasUsbDevice() const;
     // +0x14: group 0x0c sub 0x0f data[0] != 0 (gates the media eject flow).
     // Name is ours.
     uint8_t GetDiscStatus() const { return m_disc_status; }
@@ -117,9 +129,13 @@ private:
     uint8_t m_acc_status;         // +0x65
     uint8_t m_ignition_status;    // +0x66
     uint8_t m_time_flags[3];      // +0x80..0x82
+    mutable QMutex m_version_lock;
+    Versions m_versions;
     uint8_t m_platform_type;      // +0x83
     uint8_t m_platform_sub;       // +0x84
     uint8_t m_backlight_on;       // +0x85
+    uint8_t m_vehicleModel;
+    bool m_zeroCoding;
     uint8_t m_vrm_info;           // +0x86
     uint8_t m_coding_flag88;      // +0x88
     uint8_t m_rvc_coded;          // +0x8a

@@ -84,20 +84,31 @@ struct AudioVolumeStatus {
 // Updates only the volume or the mute fields; false for any other pData[0].
 bool DecodeAudioVolumeOrMute(const uint8_t* data, uint16_t len, AudioVolumeStatus* state);
 
+// Group 0x3f raw values, indexed by selector. 0x19 also carries announcement
+// volume (TX 0x1c). Keep the 24-bit 0x15 result intact.
+struct AudioSettings {
+    int value[0x1d];
+};
+bool DecodeAudioSetting(const uint8_t* data, uint16_t len, AudioSettings* settings);
+uint8_t BuildAudioRequest(uint8_t selector, uint8_t value, uint8_t operation, uint8_t (&msg)[8]);
+bool AudioClickEnabled(bool touch_tone, uint8_t hmi_run);
+enum AudioVolumeAction { kAudioNoAction, kAudioPause, kAudioResume, kAudioReleaseIpod };
+AudioVolumeAction AudioVolumeTransition(uint8_t channel, uint8_t volume, uint8_t play_mode,
+                                       uint8_t mute, bool pause_mute, uint8_t* resumed, bool* paused);
+
 // The media side of an AUDIO_AM_HMI_MUTE_STATUS (VAudioProxy::RecieveVmfMsg
 // 0x00049f24): set_play_mode is the VMediaProxy::SetHmiPlayMode argument
 // (-1 none), pause a ControlHMIPlayMode(0, 0, 0). prev_* are the stored
 // +0x32 / +0x33 before the message; volume is +0x16, ipod_status
 // VMediaProxy +0x10, pause_mute_flag +0x45. Name is ours.
-// TODO(phase3d): the app modes 9 / 0xe / 0x11 (0x00047128 == 8 keeps the
-// play mode) and the CarPlay / Android Auto / MirrorLink notifications.
+// TODO(phase3i): CarPlay / Android Auto / MirrorLink notifications.
 struct AudioMuteMediaReaction {
     int set_play_mode;
     bool pause;
 };
 AudioMuteMediaReaction DecideAudioMuteMediaReaction(bool prev_muted, uint8_t prev_mute_p2, uint8_t hmi_mute,
                                                     uint8_t mute, uint8_t audio_mode, uint16_t volume,
-                                                    uint8_t ipod_status, bool pause_mute_flag);
+                                                    uint8_t ipod_status, bool pause_mute_flag, uint8_t secondary = 0);
 
 // VDisplayProxy::SetMainPage (0x00054fcc) audio source -> logical main page
 // (table 0x003f3ac4 for sources 3..16, Tuner page 1 otherwise).
@@ -174,6 +185,9 @@ uint8_t SetupNewBlkFailedRegion(int region_mode, uint8_t platform_type);
 // false when that region leaves the language unchanged. `country` is the BAP
 // vehicle country (VBAPProxy 0x000b1fd4, 0 when not valid).
 bool RegionToLanguage(uint8_t region, int region_mode, uint8_t country, int* lang);
+// Zero means the platform or coding suppresses the BAP command.
+uint8_t BapLanguageCode(int lang, int region_mode, uint8_t platform);
+bool VehicleLanguageChanged(int region, int mode, uint8_t valid, uint8_t country, int current, int* lang);
 // pss handle_pss_read_req (pss 0x9a78) answers status 10 while its NVM data
 // is not loaded yet (DAT_0002b8b2 == 0: cleared by pss_nvm_mgr_cold_reset
 // 0xb310, set once the VIP warm-RAM backup is processed, 0xb54c).
@@ -204,6 +218,20 @@ void ResetSetupReadRetry(SetupReadRetryState* state);
 SetupReadRetryStep OnSetupReadReply(SetupReadRetryState* state, uint8_t status);
 // VPSSProxy::OnSendPSSReadSystemSetupStatusRequest 0x001c3ce0.
 extern const uint8_t kPssReadSystemSetupMsg[10];
+// 0x72:c9 reply = block, status, client tag, BE offset, BE size, payload.
+enum { kSetupReplyBytes = 7 + 20, kSetupWriteBytes = 4 + kSetupReplyBytes, kTouchToneIndex = 7 + 2 };
+bool IsCompleteSetupReply(const uint8_t* data, uint16_t len);
+enum SetupField { kSetupBrightness = 8, kSetupTouchTone = kTouchToneIndex, kSetupClock = 10, kSetupRegion = 11, kSetupKeyboard = 12,
+                  kSetupPhoneFlag = 13, kSetupActive = 22, kSetupAppFlag = 23 };
+bool FactoryResetAvailable(int row, bool phone_available, bool calling, bool app_available, bool connected);
+extern const uint8_t kFactoryMedia[4], kFactorySound[6], kFactoryPhone[4];
+extern const uint8_t kFactoryBtName[51], kFactoryRadioName[13], kFactoryPreferList[731], kFactoryCmList[514];
+bool ValidSetupField(SetupField field, uint8_t value);
+bool FailedSetupWrite(uint8_t sub, const uint8_t* data, uint16_t len);
+bool BuildPssSetupWrite(const uint8_t* data, uint16_t len, SetupField field, uint8_t value,
+                        uint8_t (&out)[kSetupWriteBytes]);
+bool DecodeExlapReply(const uint8_t* data, uint16_t len, bool* enabled);
+bool BuildPssWriteTouchTone(const uint8_t* data, uint16_t len, bool enabled, uint8_t (&out)[kSetupWriteBytes]);
 extern const uint8_t kPssReadMediaSubfolderMsg[10];
 // VPSSProxy::OnSendPSSWriteMediaSubfolderincRequest 0x001c4048: writes the
 // media "including subfolders" flag (PSS block 0x4f) as {01, value}.

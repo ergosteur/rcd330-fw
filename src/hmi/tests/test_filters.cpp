@@ -192,6 +192,7 @@ struct MockActions : public IFilterActions {
     int GetTopPopPage() const { return top_pop_page; }
     void ForceShowScreen(uint8_t scr_id) { force_screens.push_back(scr_id); }
     void NotifyHmiOn() { ++hmi_on_notifies; }
+    int GetMainPage() const { return base_screen == 0x63 ? 4 : 1; }
     int GetCurDisplayPage() const { return cur_display_page; }
     bool IsIgdtShown() const { return igdt_shown; }
     void UpdateBacklight() { ++backlight_updates; }
@@ -654,13 +655,37 @@ static void test_ipcl_app_and_radio_on_reposted_release() {
     CHECK_EQ(act.inserted_pages.size(), 3u);
 }
 
-// Review focus 5: VOICE, SETUP, PHONE, EJECT and unknown codes are
+static void test_setup_key() {
+    MockActions act;
+    VIPCLNotifyFilter filter(&act);
+    act.active_key = 4;
+    act.audio_mode = 1;
+    for (int state = 1; state <= 10; ++state)
+        filter.HandleMsg(MakeMsg(2, 4, 4, 1, 4, state));
+    const int expected[] = {11, 11, 17, 13};
+    CHECK(act.inserted_pages == std::vector<int>(expected, expected + 4));
+    CHECK(act.removed_audio_modes.empty());
+    act.shown_screens.push_back(0x4f);
+    act.browse_play_timer = true;
+    act.inserted_pages.clear();
+    filter.HandleMsg(MakeMsg(2, 4, 4, 1, 4, 4));
+    CHECK(act.inserted_pages.empty());
+    act.browse_play_timer = false;
+    act.bt_call_state[1] = 5;
+    act.audio_mode = 0xe;
+    filter.HandleMsg(MakeMsg(2, 4, 4, 1, 4, 4));
+    CHECK(act.inserted_pages == std::vector<int>(1, 11));
+    CHECK(act.closed_pops == std::vector<int>(1, 0x2f));
+    CHECK(act.removed_audio_modes == std::vector<int>(1, 0xe));
+}
+
+// Review focus 5: VOICE, PHONE, EJECT and unknown codes are
 // logged once and dropped without page changes; APP/RADIO still work after.
 static void test_ipcl_phase3_keys_are_safe() {
     MockActions act;
     VIPCLNotifyFilter f(&act);
     act.cur_screen = 0x04;
-    const uint8_t phase3[] = {3, 4, 5, 9, 0x0b, 0x63};
+    const uint8_t phase3[] = {3, 5, 9, 0x0b, 0x63};
     for (int round = 0; round < 2; ++round) {
         for (size_t i = 0; i < sizeof(phase3); ++i) {
             act.active_key = phase3[i];
@@ -711,15 +736,26 @@ static void test_display_cmd_filter() {
     CHECK_EQ(act.closed_pops[0], 0x2a);
     CHECK_EQ(act.hmi_on_notifies, 1);
 
-    // RADIO uses source commands 1 and 2 when leaving another source.
-    f.HandleMsg(MakeMsg(kFilterCmd, 2, 2, 1, 0, 0));
-    f.HandleMsg(MakeMsg(kFilterCmd, 2, 2, 2, 0, 0));
+    // RADIO source commands are consumed by VAudioCmdFilter.
+    VAudioCmdFilter audio(&act);
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 2, 1, 0, 0));
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 2, 2, 0, 0));
     CHECK_EQ(act.audio_modes.size(), 2u);
     CHECK_EQ(act.audio_modes[0], 1);
     CHECK_EQ(act.audio_modes[1], 2);
-    CHECK_EQ(act.main_pages.size(), 2u);
-    CHECK_EQ(act.main_pages[0], (1 << 8) | 1);
-    CHECK_EQ(act.main_pages[1], (2 << 8) | 1);
+    CHECK_EQ(act.tuner_queries, 2);
+    CHECK_EQ(act.inserted_pages.size(), 3u);
+    CHECK_EQ(act.inserted_pages[1], 1);
+    CHECK_EQ(act.inserted_pages[2], 1);
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 1, 0x0c, 0, 0));
+    CHECK_EQ(act.audio_modes.back(), 4);
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 1, 0x11, 0, 0));
+    CHECK_EQ(act.audio_modes.back(), 0x10);
+    CHECK_EQ(act.inserted_pages.back(), 2);
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 1, 9, 0, 0));
+    CHECK_EQ(act.audio_modes.back(), 9);
+    audio.HandleMsg(MakeMsg(kFilterCmd, 2, 4, 9, 0, 0));
+    CHECK_EQ(act.removed_audio_modes.back(), 9);
 
     // An op list running past the end of para is cut off, not over-read.
     FILTER_MSG bad = MakeMsg(1, 2, 7, 200, 2, 1);
@@ -1118,6 +1154,7 @@ int main() {
     RUN_TEST(test_power_eject_and_unhandled_subs);
     RUN_TEST(test_hmikey_short_long_release);
     RUN_TEST(test_ipcl_app_and_radio_on_reposted_release);
+    RUN_TEST(test_setup_key);
     RUN_TEST(test_ipcl_phase3_keys_are_safe);
     RUN_TEST(test_tune_down_long_release_requests_seek);
     RUN_TEST(test_radio_ultralong_beeps_then_init_auto_store);

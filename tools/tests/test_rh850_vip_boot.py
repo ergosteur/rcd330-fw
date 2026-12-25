@@ -238,7 +238,7 @@ class TestRh850F1lMainLoop(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("fedea1f0: 0x01", out.lower())
         self.assertIn("fedea23c: 0x00000002", out.lower())
-        self.assertIn("fedea2b0: 0x3134", out.lower())
+        self.assertIn("fedea2b0: 0x313a", out.lower())
         self.assertGreaterEqual(
             log.count("EIINT cause 0x0000104c"),
             5,
@@ -426,6 +426,86 @@ class TestArmVipBridgeProperty(unittest.TestCase):
                     if fh and not fh.closed:
                         fh.close()
 
+    def test_rlin_holds_unread_bytes_while_can_fifo_is_full(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as td, socket.socket(socket.AF_UNIX) as srv:
+            kernel = Path(td) / "loop.bin"
+            kernel.write_bytes(struct.pack("<HH", 0x0780, 0))  # jr 0, no ISR
+            srv.bind(f"{td}/peer")
+            srv.listen(1)
+            srv.settimeout(3)
+            args = [str(QEMU_RH850), "-M", "rh850-f1l", "-kernel", str(kernel),
+                    "-display", "none", "-serial", "none", "-monitor", "stdio",
+                    "-chardev", f"socket,id=br,path={td}/peer",
+                    "-global", "rh850-f1l-csih-dmac.chardev=br"]
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    with srv.accept()[0] as peer:
+                        for cid in range(257):
+                            send_bridge_msg(peer, VIP_BRIDGE_CAN_RX, struct.pack("<IB", cid, 0))
+                        send_bridge_msg(peer, VIP_BRIDGE_UART_RX, bytes.fromhex("00 ff 07"))
+                        time.sleep(0.5)  # 257 frames at one frame per guest millisecond
+                        proc.stdin.write("xp/1wx 0xffd000d8\nxp/1hx 0xffcf0026\n")
+                        proc.stdin.flush()
+                        time.sleep(0.1)
+                        out, err = proc.communicate("xp/1hx 0xffcf0026\nquit\n", timeout=3)
+                        self.assertEqual(proc.returncode, 0, err)
+                        self.assertIn("ffd000d8: 0x0000ff0a", out.lower())
+                        self.assertIn("ffcf0026: 0x00ff", out.lower())
+                        self.assertIn("ffcf0026: 0x0007", out.lower())
+                        self.assertNotIn("backlog full", err)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_bridge_disconnect_timeout_and_ack_retry(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            args = [str(QEMU_ARM), "-M", "rcd330", "-display", "none",
+                    "-serial", "none", "-monitor", "none"]
+            for name, prop in (("control", "chardev"), ("peer", "bridge-chr")):
+                args += ["-chardev", f"socket,id={name},path={td}/{name},server=on,wait=off",
+                         "-global", f"rcd330-vip.{prop}={name}"]
+            with subprocess.Popen(args) as proc, socket.socket(socket.AF_UNIX) as ctl, \
+                    socket.socket(socket.AF_UNIX) as peer:
+                try:
+                    ctl.settimeout(2)
+                    peer.settimeout(2)
+                    deadline = time.monotonic() + 3
+                    while not os.path.exists(f"{td}/peer") and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    ctl.connect(f"{td}/control")
+                    for cmd in (b"TEMP 19", b"TIME 2026 12 15 13 40 00"):
+                        ctl.sendall(cmd + b"\n")
+                        self.assertIn(b"ERR RH850 bridge disconnected", ctl.recv(128))
+                    peer.connect(f"{td}/peer")
+                    send_bridge_msg(peer, VIP_BRIDGE_GPIO_SRQ, b"\x01")
+
+                    def request(flags):
+                        send_bridge_msg(peer, VIP_BRIDGE_GPIO_SRQ, b"\x00")
+                        for _ in range(50):
+                            kind, actual, payload = recv_bridge_msg(peer)
+                            if kind == VIP_BRIDGE_SPI_REQ:
+                                self.assertEqual(actual, flags)
+                                return payload
+                            self.assertNotEqual(kind, VIP_BRIDGE_UART_RX)
+                        self.fail("missing SPI request")
+
+                    self.assertEqual(request(1), bytes(2))
+                    send_bridge_msg(peer, VIP_BRIDGE_SPI_RESP, bytes(2))
+                    ctl.sendall(b"HOSTCMD 08 03 42\n")
+                    self.assertIn(b"OK HOSTCMD", ctl.recv(128))
+                    time.sleep(0.35)  # Lose the ACK SRQ, then start a new data burst.
+                    frame = request(1)
+                    self.assertEqual(frame[4:-2], bytes.fromhex("080342"))
+                    ack = bytes.fromhex("0005012348")
+                    for response in (ack[:-1] + b"\x00", ack):
+                        send_bridge_msg(peer, VIP_BRIDGE_SPI_RESP, bytes(2))
+                        self.assertEqual(request(0), ack)
+                        send_bridge_msg(peer, VIP_BRIDGE_SPI_RESP, response)
+                        self.assertEqual(request(1), bytes(2) if response == ack else frame)
+                finally:
+                    proc.terminate()
+
     def test_arm_bridge_forwards_gui_can_rx_and_receives_gpio_rev(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as td:
             br_sock = os.path.join(td, "arm_vip_br.sock")
@@ -476,7 +556,8 @@ class TestArmVipBridgeProperty(unittest.TestCase):
                 time.sleep(0.05)
                 out, err = p.communicate("xp/1wx 0x021fc018\nquit\n", timeout=5)
                 self.assertEqual(p.returncode, 0, err)
-                self.assertIn("021fc018: 0x00000000", out.lower())
+                # Bit 0 reports the queued PQ camera popup. Bit 2 is active low.
+                self.assertIn("021fc018: 0x00000001", out.lower())
             finally:
                 for sock in (br, ctl):
                     if sock is not None:
@@ -697,10 +778,10 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
                 m2, _, p2 = recv_bridge_msg(br)
                 m3, _, p3 = recv_bridge_msg(br)
                 self.assertEqual(m1, VIP_BRIDGE_ADC_SET)
-                self.assertEqual(struct.unpack("<BH", p1), (0, (14200 << 12) // 0x58F2))
+                self.assertEqual(struct.unpack("<BH", p1), (0, ((14200 << 12) + 0x58F1) // 0x58F2))
                 self.assertEqual((m2, p2), (VIP_BRIDGE_GPIO_IN, bytes([8, 0, 1])))
                 self.assertEqual(m3, VIP_BRIDGE_CAN_RX)
-                self.assertEqual(struct.unpack("<IB", p3[:5]), (0x571, 6))
+                self.assertEqual(struct.unpack("<IBB", p3[:6]), (0x571, 6, 184))
 
                 send_ctl("ENGMODE 1")
                 m_eng, _, p_eng = recv_bridge_msg(br)
@@ -985,6 +1066,16 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
             def read_log():
                 return Path(arm_log).read_text(errors="replace") if os.path.exists(arm_log) else ""
 
+            def expect_hmi(cmd, event, timeout=5):
+                offset = len(read_log())
+                send_ctl(cmd)
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if event in read_log()[offset:]:
+                        return
+                    time.sleep(0.1)
+                self.fail(f"{cmd} did not produce {event}")
+
             try:
                 deadline = time.time() + 10.0
                 while time.time() < deadline and not (os.path.exists(ctrl_sock) and os.path.exists(rh_mon_sock)):
@@ -1015,7 +1106,16 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
                 self.assertNotIn("ShowPage 232", boot_log, "Unexpected SafeCode lock screen on boot")
 
                 # 2. Boot coding + live coding via RLIN30 EOL (0x25a68)
+                # Home can precede PA_INFO_HOST_START_COMPLETE by several seconds.
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if mon_xp_bytes(0xFEDEA22F, 1)[0] & 2:
+                        break
+                else:
+                    self.fail("RH850 never received PA_INFO_HOST_START_COMPLETE")
                 boot_coding = mon_xp_bytes(0xFEE00410, 7)
+                while boot_coding != bytes.fromhex("01000440040001") and time.monotonic() < deadline:
+                    boot_coding = mon_xp_bytes(0xFEE00410, 7)
                 self.assertEqual(boot_coding, bytes.fromhex("01000440040001"),
                                  f"Boot coding mismatch: {boot_coding.hex()}")
                 send_ctl("CODING 01000240020002")
@@ -1040,6 +1140,11 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
                 time.sleep(3.2)
                 self.assertEqual(mon_xp_bytes(0xFEE01139, 1), bytes([0x9C]),
                                  "Outside temp disappeared after >3s (CAN keepalive failure)")
+
+                # PQ 0x65D carries the clock in the upper 36 bits (VIP 0x2d670).
+                send_ctl("TIME 2026 12 15 13 40 00")
+                time.sleep(0.5)
+                self.assertEqual(mon_xp_bytes(0xFEE010C0, 4), bytes.fromhex("e1d75000"))
 
                 # 5. RDS simulator via RIIC0 SAF775x virtual responder
                 self.assertEqual(mon_xp_bytes(0xFEDEB7BA, 1), b"\x01", "SAF775x DSP did not finish boot")
@@ -1079,23 +1184,35 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
                 while time.time() < batt_deadline and "ShowPage 147" not in read_log()[off_batt:]:
                     time.sleep(0.25)
                 batt_mv = struct.unpack("<H", mon_xp_bytes(0xFEDEA2B0, 2))[0]
-                self.assertTrue(9800 <= batt_mv <= 10600, f"Unexpected RH850 batt_mv={batt_mv}")
+                self.assertEqual(batt_mv // 100, 102)
                 bem = mon_xp_bytes(0xFEE0110C, 6)
-                self.assertEqual((bem[3], bem[5]), (0x40, 0x02), f"BEM CAN 0x571 mismatch: {bem.hex()}")
+                self.assertEqual((bem[0], bem[3], bem[5]), (104, 0x40, 0x02), f"BEM CAN 0x571 mismatch: {bem.hex()}")
                 self.assertIn("ShowPage 147", read_log()[off_batt:], "Low battery popup (ShowPage 147) did not show")
                 send_ctl("BATT 126")
                 send_ctl("IGN 2")
                 time.sleep(0.5)
 
+                self.assertNotIn("pwr client 2 didn't response", read_log(),
+                                 "PSS stopped answering power-agent health checks")
+
                 # 8. Emergency call (P8_1 -> RH850 0x166d6 sets DAT_ram_fee00160=1/0 natively)
-                send_ctl("ECALL 1")
+                expect_hmi("ECALL 1", "Mute Data is 1")
                 time.sleep(0.5)
                 self.assertEqual(mon_xp_bytes(0xFEE00160, 1), b"\x01",
                                  "RH850 eCall mute state (0xFEE00160) did not assert on P8_1 LOW")
-                send_ctl("ECALL 0")
+                expect_hmi("ECALL 0", "Mute Data is 0")
                 time.sleep(0.5)
                 self.assertEqual(mon_xp_bytes(0xFEE00160, 1), b"\x00",
                                  "RH850 eCall mute state (0xFEE00160) did not clear on P8_1 HIGH")
+
+                expect_hmi("REV 1", "vcar_rvc Page Start")
+                expect_hmi("REV 0", "vcar_rvc Page End")
+                expect_hmi("SAFECODE 1", "ShowPage 232")
+                expect_hmi("SAFECODE 0", "OnSendNetworkSafecodeLockState pData[5]=0")
+                try:
+                    expect_hmi("BTN SETUP 1", "ShowPage 57", timeout=15)
+                finally:
+                    send_ctl("BTN SETUP 0")
             finally:
                 for sock in (ctrl, mon):
                     if sock is not None:
@@ -1337,9 +1454,11 @@ class TestRunRcd330VipCoSim(unittest.TestCase):
                 off_clr = len(read_log())
                 self.assertIn("OK OPS", send_ctl("OPS 255 255 255 255"))
                 clr_deadline = time.time() + 4.0
-                while time.time() < clr_deadline and "mutestatus = 0" not in read_log()[off_clr:]:
+                # The mute event precedes the popup ACK and page teardown.
+                while time.time() < clr_deadline and "vcar_ops Page End" not in read_log()[off_clr:]:
                     time.sleep(0.25)
                 self.assertIn("mutestatus = 0", read_log()[off_clr:])
+                self.assertIn("vcar_ops Page End", read_log()[off_clr:])
 
                 # 5. MQB RVC (Gateway_72 0x3DB + gpio44 + BAP PDC FctId 0x15 [0x21, 0x03]) -> vcar_rvc
                 off_rvc = len(read_log())

@@ -1,6 +1,6 @@
 # IPC (`opt/vmf`) & Vehicle Gateway (`opt/vgw`) Protocol
 
-All infotainment services communicate over the Visteon Message Framework (**VMF**) daemon (`opt/vmf`) using `libvmf_client.so` (and optional `libvmf_trace.so`). Vehicle CAN traffic never reaches Linux directly; it passes through the **Renesas RH850 VIP MCU** over SPI IPCL (`libHAL.so.1.0.0`, `/dev/spidev0.0` + `/dev/v850srq` + GPIO 83), terminated by `opt/vgw`.
+All infotainment services use the Visteon Message Framework (**VMF**) daemon (`opt/vmf`) through `libvmf_client.so`. They can also use `libvmf_trace.so`. Vehicle CAN traffic never reaches Linux directly. It passes through the **Renesas RH850 VIP MCU** over SPI IPCL (`libHAL.so.1.0.0`, `/dev/spidev0.0` + `/dev/v850srq` + GPIO 83). The SPI IPCL connection ends at `opt/vgw`.
 
 ---
 
@@ -33,8 +33,24 @@ For CLI testing on the target or inside QEMU, [`opt/tools/vmf_send`](decompiled/
 
 `opt/vgw` registers with `opt/vmf` using `libvmf_client.so` and runs three threads:
 1. **Main VMF RX Thread**: Subscribes to VMF groups **`[0x8f, 0x8d, 0x7c]`**, looks up `(vmf_grp, vmf_sub)` in a **44-entry TX routing table** ([`0x8b78`](decompiled/5624/vgw/pseudocode/functions/0x8b78.c)..[`0xa320`](decompiled/5624/vgw/pseudocode/functions/0xa320.c)), translates the header, and calls `spi_ipcl_write` in `libHAL.so.1.0.0`.
-2. **SPI IPCL RX Thread**: Reads frames via `spi_ipcl_read` ([`0x1439c`](decompiled/5624/hal_osal/libHAL/functions/0x1439c.c)) from the Renesas RH850 VIP MCU, maps `(ipcl_grp, ipcl_sub)` through a **36-entry RX routing table**, and publishes VMF events back onto the bus for `opt/hmi`, `opt/pwr_agent`, and `opt/diag`.
+2. **SPI IPCL RX Thread**: Reads frames via `spi_ipcl_read` (`0x14880`) from the Renesas RH850 VIP MCU, maps `(ipcl_grp, ipcl_sub)` through a **36-entry RX routing table**, and publishes VMF events back onto the bus for `opt/hmi`, `opt/pwr_agent`, and `opt/diag`.
 3. **Power Thread (`0x8e`)**: Dedicated fast-path forwarding `(0x8e, 0xd9) -> (0x8f, 0xfe, len=4)` power management handshakes.
+
+### Dual-QEMU transport
+
+The [ARM bridge](../qemu/hw/misc/rcd330_vip.c) rejects vehicle commands when the RH850 socket is closed. An `OK` reply means local acceptance. It does not confirm that the firmware applied the command.
+
+Stock `libHAL` installs the SIGIO handler at `0x1439c`. The handler at `0x13dd4` checks all five ACK bytes (`00 05 01 23 48`). The bridge retains the outgoing frame until that ACK arrives. Each SPI wait has a 250 ms watchdog. After a timeout, the next service request starts a new data exchange. The automatic boot sequence waits for the first successful exchange.
+
+PQ coding also requires `PA_INFO_HOST_START_COMPLETE` (IPCL `01:03`, command `04`). The bridge waits for its ACK before sending automatic PQ coding. On 5624, `pa_host_start_complete` at `0x14ee8` sets bit 1 at `0xFEDEA22F`. The EOL coding handler at `0x25a68` checks this bit through `0x149f2`. The home screen can appear before the flag changes. The earlier CarIf request `0C:01 57` does not set the flag.
+
+The [RH850 bridge](../qemu/hw/rh850/f1l_csih_dmac.c) sends one CAN frame per guest millisecond. It retries the oldest frame when the RSCAN FIFO is full. It warns if all 320 pending slots fill. The [UART model](../qemu/hw/rh850/f1l_periph.c) holds each byte until the firmware reads LURDR at channel offset `0x26` (5624 ISR helper `0x1a77a`). The EOL parser at `0x26110` checks frame length and checksum.
+
+### PSS health checks on 5624
+
+The PSS service requests a 4 KiB VMF worker stack at `0x9854`. OSAL passes the stack size to pthreads at `0x15b88`. In the previous Zig ARM build, inlining the flash erase buffer made `shim_open_impl` use 4,384 bytes and `ioctl` use 4,200 bytes. A guest trace showed SIGSEGV in `strncmp` with the stack pointer inside the guard page. The [HAL shim](../tools/arm_hal_shim/hal_gpio_shim.c) now keeps the erase buffer in read-only storage.
+
+The `pwr_agent` client table at `0x1b630` identifies client 2 as `./pss` (VMF group `0x8c`). PSS handles the `0xd9` health request at `0x9a78`. After ten missed responses, `pa_app_health_monitor_periodic_handler` (`0xcdcc`) sends `02 <counter> 03 <state>` through VMF `0x8f:03`. In a failed boot, CAN transmission stopped after this report while the SPI link continued to exchange ACKs. Check the guest process list for a defunct `pss` if the serial log reports `pwr client 2 didn't response 10 times`.
 
 ### SPI IPCL Frame Wire Format (`libHAL.so.1.0.0`)
 Each VIP -> SoC IPCL frame transferred over `/dev/spidev0.0` (with chip-select / handshake on GPIO 83 and interrupt notifications on `/dev/v850srq`) has the structure:
@@ -90,7 +106,7 @@ Derived from `VBaseProxy::RegisterVmfGroup` ([`0x5fdd4`](decompiled/5624/hmi/fun
 | `HMI -> VIP` (`VBAPProxy`) | `(0x8F, 0x24)` | `(0x0C, 0x01)` | BAP HMI startup (`0x57` -> ACK `0x69`), BAP HMI exit (`0x72` -> ACK `0x6B`), vehicle settings, OPS/RVC popup control (`0x49`), climate, MFA reset, and cluster clock/time sync; PQ single-call `0x6F` via `LSG 0x31`; on MQB also BAP Telephone `LSG 0x28` opcodes `0x5D..0x79` (see [cluster-integration.md](cluster-integration.md)) |
 | `bt -> VIP` | `(0x8F, 0x26)` | `(0x0C, 0x05)` | Direct `opt/bt` ([`0xdaa8`](decompiled/5624/services/bt/functions/0xdaa8.c)) BAP feed; enters the same VIP `IPCL 0x0C` switch as `0x0C:0x01` (MQB VIP handles `0x53`, `0x5E`, `0x5F`, `0x62`, `0x6C`, `0x6D`; see [cluster-integration.md](cluster-integration.md) §4.3) |
 | `exlap -> VIP` | `(0x8F, 0x2F)` | `(0x0C, 0x07)` | EXLAP / CarIf version query (`[0x00]` -> reply on `IPCL 0x0C:0x08`) |
-| `HMI <-> VIP` (`VAudioProxy` / `VPowerProxy`) | `(0x8F, 0x27)` / `(0x74, 0x01)` | `(0x08, 0x03)` / `(0x08, 0x02)` | Audio mode save/get (`0x01`/`0x02` -> `0x81`), backlight (`0x04`/`0x05`), battery voltage query (`0x13` -> `0x8B` `[0x8B, hw_state, volt_dV_hi, volt_dV_lo]` displayed as `%u.%u V` in ETM), hardware eCall mute pin (`0x19` -> `0x90`, `0`=inactive, `1`=eCall), volume knob (`0x8C`), SWC keys (`0x83`) |
+| `HMI <-> VIP` (`VAudioProxy` / `VPowerProxy`) | `(0x8F, 0x27)` / `(0x74, 0x01)` | `(0x08, 0x03)` / `(0x08, 0x02)` | Audio mode save/get (`0x01`/`0x02` -> `0x81`), backlight (`0x04`/`0x05`), battery voltage query (`0x13` -> `0x8B` `[0x8B, hw_state, volt_dV_hi, volt_dV_lo]` displayed as `%u.%u V` in ETM), hardware eCall mute notification (`0x90`, `0`=inactive, `1`=eCall), volume knob (`0x8C`), SWC keys (`0x83`) |
 | `pwr_agent <-> VIP` | `(0x8F, 0x2B)` / `(0x10, 0x05)` | `(0x0E, 0x01)` / `(0x0E, 0x02)` | VRM platform/brand/vehicle/part-number (`0x01` -> `0x02`, 17 B) & HW part/version/serial (`0x03` -> `0x04`, 29 B) |
 | `HMI -> VIP` (`VPowerProxy`) | `(0x8F, 0x2E)` | `(0x01, 0x0C)` | USB power reset, display power control |
 | `Power -> VIP` | `(0x8E, 0xD9)` | `(0x8F, 0xFE)` | Power clamp / standby handshake (`len = 4`) |
@@ -111,9 +127,26 @@ Derived from `VBaseProxy::RegisterVmfGroup` ([`0x5fdd4`](decompiled/5624/hmi/fun
 
 ---
 
+### PQ emulator controls (5624 VW)
+
+The emulator supplies three host notifications for explicit controls. The RH850 continues to process the physical inputs.
+
+- `ECALL` drives P8_1 and sends `08:02 [90, state]`. The VIP updates the pin at `0x166d6` but ignores query `0x19` at `0x11aa6`.
+- `SAFECODE` sends `06:0C [01, state]`. The stock HMI checks the region at `0xb9970`. CAN `0x651` carries system information.
+- `REV` updates CAN `0x470` and GPIO44. With RVC coding enabled, the emulator sends `0C:02 [4B, 02, mode, flag]` as in VIP `0x2ffae`. Mode 3 opens the camera. Mode 0 closes it. The emulator has no analog video source.
+
+`BATT` rounds the ADC count up because VIP `0x16124` and `0x1638e` truncate voltage twice. CAN `0x571` byte 0 uses 0.05 V steps above 5 V. Select **CL_S (ACC)** to test the low-voltage warning.
+
 ## 5. AM/FM Tuner Protocol (`IPCL 0x05:0x01` <-> `0x05:0x00` / `VMF 0x8F:0x22` <-> `0x6F:0x00`)
 
-Verified directly against `5624_vw` `opt/hmi` `VAMFMProxy` ([`0xae28c`](decompiled/5624/hmi/functions/0xae28c.c)), `VTunerData` ([`0x199278`](decompiled/5624/hmi/functions/0x199278.c)), `VTunerMainPage` ([`0x121ad8`](decompiled/5624/hmi/functions/0x121ad8.c), [`0x12226c`](decompiled/5624/hmi/functions/0x12226c.c), [`0x1232e4`](decompiled/5624/hmi/functions/0x1232e4.c)), `VTunerStationList` ([`0x16d160`](decompiled/5624/hmi/functions/0x16d160.c)), volume-permit check ([`0x4aed0`](decompiled/5624/hmi/functions/0x4aed0.c)), and RH850 `vipImage.bin` ([`0x3185e`](decompiled/5624/vip/functions/0x3185e.c), [`0x31af8`](decompiled/5624/vip/functions/0x31af8.c), [`0x32126`](decompiled/5624/vip/functions/0x32126.c), [`0x34adc`](decompiled/5624/vip/functions/0x34adc.c), [`0x366b0`](decompiled/5624/vip/functions/0x366b0.c)).
+We checked the tuner behavior against these functions in `5624_vw`.
+
+- `opt/hmi` `VAMFMProxy` ([`0xae28c`](decompiled/5624/hmi/functions/0xae28c.c))
+- `VTunerData` ([`0x199278`](decompiled/5624/hmi/functions/0x199278.c))
+- `VTunerMainPage` ([`0x121ad8`](decompiled/5624/hmi/functions/0x121ad8.c), [`0x12226c`](decompiled/5624/hmi/functions/0x12226c.c), [`0x1232e4`](decompiled/5624/hmi/functions/0x1232e4.c))
+- `VTunerStationList` ([`0x16d160`](decompiled/5624/hmi/functions/0x16d160.c))
+- Volume-permit check ([`0x4aed0`](decompiled/5624/hmi/functions/0x4aed0.c))
+- RH850 `vipImage.bin` ([`0x3185e`](decompiled/5624/vip/functions/0x3185e.c), [`0x31af8`](decompiled/5624/vip/functions/0x31af8.c), [`0x32126`](decompiled/5624/vip/functions/0x32126.c), [`0x34adc`](decompiled/5624/vip/functions/0x34adc.c), [`0x366b0`](decompiled/5624/vip/functions/0x366b0.c)).
 
 ### VIP -> HMI Notifications (`IPCL 0x05:0x00` -> `VMF 0x6F:0x00`)
 
@@ -338,3 +371,139 @@ send while leaving the mute in effect. The power-handover notice uses
 `0x6e:0x01` when timestamp bytes 1–4 are nonzero, ACC is on, ignition is
 off and an HFP call is active. [Stock steering handler](decompiled/5624/hmi/functions/0x576b0.c) ·
 [Stock power receiver](decompiled/5624/hmi/functions/0x5bab4.c)
+
+### Sound settings and source selection (5624 VW)
+
+The [audio proxy](../src/hmi/control_logic/subsystem/audio/vaudioproxy.cpp) registers for connection group `0x3d` and audio status group `0x3f`. The selector is the **first payload byte**, independent of the VMF sub-ID. The display task queues type 6 messages containing group, sub-ID and payload. The separate two-byte mute notification is `01 mute`.
+
+Stock PQ and MQB captures using `/opt/tools/vmf_rcv 60 61 62 63` show the following payloads. VMF pads short requests to four bytes on the receiving side.
+
+| Group | Payload (hex) | Meaning |
+|---|---|---|
+| 3c | c2 3d 02 00 | Connect tuner source 2. Removal uses c3 or c4. |
+| 3d | c0 03 02 00 00 | Source connection state. Selector c1 reports the build result. |
+| 3e | 02 3f 01 00 | Start maximum switch-on volume preview. Operation 00 ends it. |
+| 3e | 02 3f 04 0f | Set maximum switch-on volume to 15. |
+| 3e | 0e 3f 04 0a | Set bass to 10, one step above centre. |
+| 3e | 15 3f 00 00 | Touch feedback tone. |
+| 3f | 02 0e 00 00 | Maximum switch-on volume status, 14. |
+
+The [portable encoder and decoders](../src/hmi/control_logic/subsystem/proxy_decoders.cpp) distinguish absolute adjustments (operation 4), relative adjustments (2 and 3), single-value settings and queries. The [queue](../src/hmi/control_logic/subsystem/audio/audio_queue.cpp) models current and previous sources for the 17 registered IDs. Phone modes 9, 14 and 17 consult the underlying source. Queue removal and tuner fallback are exercised by [host tests](../src/hmi/tests/test_audio_queue.cpp).
+
+The [Sound scenario](../tools/tests/test_hmi_sound.py) compares all group 0x3c and 0x3e requests in order, including repeated slider values. With touch tones off, PQ sent 35 requests. Earlier PQ and MQB captures with touch tones on included 36 additional requests for selector 0x15. The recreated HMI matched each stock sequence byte-for-byte.
+
+### System Setup persistence in 5624
+
+The HMI requests block `0x4b` with `8c 00 00 06 72 4b 00 00 00 14`.
+The `72:c9` reply contains the block, status, client tag, four-byte big-endian size and 20 data bytes.
+The [receiver](decompiled/5624/hmi/functions/0x1c5a90.c) uses status 0 for success and statuses 2, 3 and 5–9 for defaults.
+The recreation retries status 10 every 200 ms, up to 50 times.
+The [writer](decompiled/5624/hmi/functions/0x1c3b18.c) sends `8c 01 00 1b 72 4b 00 00 00 00 14` plus 20 bytes.
+The recreation preserves the client tag and unedited opaque fields. It keeps edits local until a complete successful read.
+The `72:ca` acknowledgment reports failure for statuses 1, 3 and 5–9. It does not restore fields.
+The display task receives message type `0x13` with group, sub-ID and payload through `0x633a4` and `0x64278`.
+
+| Reply offset | Write offset | Field and stock behavior |
+|---|---|---|
+| 7 | 11 | Screen-off timer enable at display +0x35. Stock skips this byte on restore. Writes use the current setting. |
+| 8 | 12 | Brightness 0–4, default 2. Restore and edits send `8f:27 07 value` to the VIP. |
+| 9 | 13 | Touch tone, Boolean, default 1. |
+| 10 | 14 | Clock display, Boolean, default 1. Restore and edits send `8f:27 14 value`. |
+| 11 | 15 | Region 0–4 or 255. Setup object `0x1ffc10` stores the fallback at +5. Use 1 outside region mode 2. In mode 2 use 255 on platform 1 and 0 otherwise. |
+| 12 | 16 | Keyboard layout, Boolean, default 1. |
+| 13–14 | 17–18 | Boolean flags at setters `0xc2acc` and `0x50b80`. Both default to 1 after read failure. |
+| 15–18 | 19–22 | Four BAP bytes, setters `0xb1f64`, `0xb1f74`, `0xb1f6c`, `0xb1f5c`. |
+| 19–21 | 23–25 | Three bytes passed to `0x4cc40`. |
+| 22–23 | 26–27 | Setup active and App-Connect flags. Stock inverts the second flag on both read and write. |
+| 24–26 | 28–30 | Stock writes zeros. The recreation preserves these bytes. |
+
+Stock treats nonzero Boolean values as true. EE sets byte 22 on entry and clears it on exit. Explicit resets also change flags 13 and 23.
+A successful restore does not write block `0x4b`. Each user edit writes the current block.
+Stock also calls its setters after failed reads. The recreation avoids those writes because the remaining data is unknown.
+
+Block `0x56` holds three additional keyboard flags. In region mode 2, a successful read invokes [the setter](decompiled/5624/hmi/functions/0x5076c.c) three times.
+Each call writes `8c 01 00 0a 72 56 00 00 00 00 03` and all three flags.
+On server readiness (`d2:05`), the HMI requests block `0x60` and applies the cached state.
+On the activation row, the HMI sends `c4:05` to stop the server. It sends `c4:04` to start the server.
+The server reports disabled on `d2:03` and enabled on `d2:01`. The HMI then writes the reported value.
+During startup the server requests an address on `d2:00`. Without a projection session the HMI sends `c4:08 00 00` before the write.
+
+Block `0x60` holds one Exlap byte. Only 1 enables Exlap. Read failure selects 1.
+The [normalization write](decompiled/5624/hmi/functions/0x1c4204.c) sends `8c 01 00 08 72 60 00 00 00 00 01 value`.
+Stock suppresses normalization when display +0xe0 equals 1 and region mode equals 2. Phase 3f owns the remaining display-mode condition.
+
+### Language selection and Bluetooth names on 5624 VW
+
+Screen `0xed` stores the region in block `0x4b`. Region `0xff` selects Automatic on PQ.
+Explicit regions use the same numbers as the UI language slots.
+[SetLanguage](decompiled/5624/hmi/functions/0x508f0.c) updates IGDT and sends `{0x0e, 2, 1, slot}` through `0x500b8` and `0x65454`.
+Group 1 refreshes the Setup labels at `0x154078` and the Tuner text.
+IGDT uses VWThesis MQB Light or Regular and uses FZHT_GB18030 for Chinese glyphs.
+
+| Slot | Locale | Media payload on `29:00` | MQB payload on `8f:24` | Keyboard index in `0x56` |
+|---|---|---|---|---|
+| 0 | en_US | `23 00` | `19 02` | — |
+| 1 | zh_CN | `23 01` | `19 17` | — |
+| 2 | pt_BR | `23 02` | `19 1a` | 1 |
+| 3 | ru_RU | `23 03` | `19 10` | 2 |
+| 4 | es_MX | `23 04` | `19 14` | 0 |
+
+[Media](decompiled/5624/hmi/functions/0xd6f34.c) sends the resolved slot when it requests a language update.
+PQ sends no BAP language command. MQB sends codes for slots 2–4 only in region mode 2.
+In Automatic mode, [the BAP receiver](decompiled/5624/hmi/functions/0xb9970.c) checks `a2:06` byte 0 for validity 1.
+In mode 2, byte 1 selects Russian for `0d`, Portuguese for `06` or `15`, Spanish for `05` or `13`, and English otherwise.
+Other modes accept changes only for `02` (English) and `09` (Chinese).
+An unchanged slot or invalid report causes no update. Country changes preserve region `0xff`.
+
+Mode 2 lists English, Spanish, Portuguese and Russian. Other modes list Chinese and English.
+PQ adds Automatic at the top. Selecting Spanish, Portuguese or Russian enables the corresponding keyboard immediately.
+Screen `0xe9` disables the active language row. Opening the page does not write the flags.
+The keyboard layout remains a separate Boolean in block `0x4b`.
+
+At startup, [the HMI](decompiled/5624/hmi/functions/0x1c3700.c) requests the saved Bluetooth name with `8c 00 00 06 72 0b 00 00 00 28`.
+A valid nonempty name goes to Bluetooth as `22:3e`, followed by a byte count and the name.
+An empty or failed read also writes the default to block `0x0b` as 40 zero-padded bytes.
+[The default](decompiled/5624/hmi/functions/0x1c3794.c) is `Rádio VW` for Portuguese, `Устp. VW` for Russian and `VW Radio` otherwise.
+The Russian label uses a Latin `p`. Platform subtype 1 uses `Skoda Radio`.
+
+The [language callback](decompiled/5624/hmi/functions/0x167884.c) uses the reported Bluetooth name length, normally 128, and updates block `0x0b`.
+The Chinese callback skips this operation. The recreation preserves custom names without rewriting them.
+It zero-fills the 128-byte field because the stock sender copies at most 60 bytes into a shorter buffer.
+
+MQB [Diag_Provide_Coding](decompiled/5624/services/diag/functions/0x13660.c) sends `a1:0e a0 1e brand`.
+[The diagnostic receiver](decompiled/5624/hmi/functions/0x1fe10c.c) clears block `0x0b` before it attempts to install the boot logo.
+The recreation returns the observed QEMU failure response `a0 1e 00 01 01` without attempting a flash write.
+This coding message can clear a restored name independently of a factory reset.
+
+### Factory settings on screen EB
+
+The [confirmation handler](decompiled/5624/hmi/functions/0x1c796c.c) closes the popup before it dispatches the selected row.
+The recreation clears the pending selection first. Cancel and repeated confirmations send no reset.
+The row numbers include the section headers at 0 and 2.
+
+| Row | Confirmed command sequence for a disconnected unit |
+|---|---|
+| 3 Radio | Use the tuner reset at `0xaf070`. Send `8f:22 50 00 00`, then query seek mode. |
+| 4 Media | Send `71:04` without payload. |
+| 5 Sound | Send `3e:00 16 00`, then enable touch tone in block `0x4b`. |
+| 6 System | Enable Exlap with `c4:04`. Restore clock display, region, keyboard and brightness. Clear block `0x56` in region mode 2. |
+| 7 Phone | Send `71:07`, set reply byte 13 to 1, clear the 40-byte block `0x0b`, then send `22:3e 08` and the eight bytes of `VW Radio`. |
+| 8 App-Connect | Set reply byte 23 to 0. Clear ten 72-byte preference records in block `0x5b`. Send ten empty 51-byte records to `82:09`, then enable Exlap. |
+
+[Reset all](decompiled/5624/hmi/functions/0x31764.c) runs Radio, Media, Sound and System first.
+It clears the two names before the phone command, enables Exlap and clears the preference records twice.
+Region mode 2 also writes `01 01 00` to block `0x61` before the second preference reset.
+The final write replaces the 64-byte vehicle ID in block `0x62`.
+Use disposable emulator storage to test this sequence.
+The recreation omits projection teardown, optional BAP time synchronization and some internal notifications.
+A successful send does not confirm that the service saved the reset.
+The recreation requires a complete block `0x4b` before it starts a reset that changes this block.
+This guard prevents a partial reset after a failed read.
+
+### Setup time and units messages
+
+The HMI sends group `8f`, sub-ID `24`. The time payload is `0a HH MM`. The date payload is `09 YH YL MM DD` with a big-endian year.
+The format payload is `48 date-format 12-hour-flag`. The date format codes are 0 for day first, 1 for month first and 2 for year first.
+Unit selectors are 2 for temperature, 3 for distance and speed together, 4 for pressure, 5 for volume and 6 for consumption.
+Group `70`, sub-ID `01` returns the date, time and format under selectors `0d`, `0e` and `0f`. Unit replies use selectors `16` through `1a`.
+The [host vectors](../src/hmi/tests/test_time.cpp) check calendar command bytes. The live editor tests compare six unit requests and ten calendar requests.

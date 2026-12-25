@@ -5,6 +5,79 @@
 #include "display/page/media/media_popup_text.h"
 #include "tests/test_runner.h"
 
+static void test_audio_settings() {
+    AudioSettings settings = {};
+    const uint8_t scalar[] = {2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+    for (unsigned i = 0; i < sizeof(scalar); ++i) {
+        uint8_t reply[] = {scalar[i], 2};
+        CHECK(!DecodeAudioSetting(reply, 1, &settings));
+        CHECK(DecodeAudioSetting(reply, 2, &settings));
+        CHECK_EQ(settings.value[scalar[i]], 2);
+        reply[1] = 9;
+        CHECK(DecodeAudioSetting(reply, 2, &settings));
+        CHECK_EQ(settings.value[scalar[i]], scalar[i] >= 7 && scalar[i] <= 9 ? 0 : 9);
+    }
+    const uint8_t tone[] = {0x15, 1, 2, 3};
+    const uint8_t all[] = {0x19, 8, 7};
+    const uint8_t unknown[] = {0xff, 123};
+    CHECK(!DecodeAudioSetting(0, 4, &settings));
+    CHECK(!DecodeAudioSetting(unknown, 2, &settings));
+    CHECK(!DecodeAudioSetting(tone, 3, &settings));
+    CHECK(DecodeAudioSetting(tone, 4, &settings));
+    CHECK_EQ(settings.value[0x15], 0x010203);
+    CHECK(!DecodeAudioSetting(all, 2, &settings));
+    CHECK(DecodeAudioSetting(all, 3, &settings));
+    CHECK_EQ(settings.value[0x19], 8);
+    CHECK_EQ(settings.value[0x1c], 7);
+}
+
+static void test_audio_requests() {
+    // selector, payload length, reply group, data bytes
+    const uint8_t requests[][5] = {
+        {0,4,63,4,9}, {2,4,63,4,9}, {3,4,63,4,9}, {4,4,63,9,0},
+        {6,4,63,4,9}, {7,3,63,9,0}, {8,3,63,9,0}, {9,3,63,9,0},
+        {10,3,63,9,0}, {11,4,63,4,9}, {12,4,63,4,9}, {13,3,63,9,0},
+        {14,4,63,4,9}, {15,4,63,4,9}, {16,4,63,4,9}, {17,3,63,9,0},
+        {18,4,63,9,1}, {21,3,63,9,0}, {22,2,0,0,0}, {23,4,63,1,4},
+        {25,2,63,0,0}, {28,4,63,4,9}
+    };
+    uint8_t msg[8];
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        const uint8_t* v = requests[i];
+        CHECK_EQ(BuildAudioRequest(v[0], 9, 4, msg), 4 + v[1]);
+        const uint8_t expected[] = {0x3e, 0, 0, v[1], v[0], v[2], v[3], v[4]};
+        for (int j = 0; j < 4 + v[1]; ++j) CHECK_EQ(msg[j], expected[j]);
+    }
+    CHECK(AudioClickEnabled(true, 1));
+    CHECK(!AudioClickEnabled(true, 0));
+    CHECK(!AudioClickEnabled(true, 2));
+    CHECK(!AudioClickEnabled(false, 1));
+    CHECK_EQ(BuildAudioRequest(0x15, 0, 4, msg), 7);
+    CHECK_EQ(msg[6], 0);
+    CHECK_EQ(BuildAudioRequest(0xff, 0, 0, msg), 0);
+    CHECK_EQ(BuildAudioRequest(0, 0, 2, msg), 8);
+    CHECK_EQ(msg[6], 2);
+}
+
+static void test_audio_volume_edges() {
+    uint8_t resumed = 1;
+    bool paused = false;
+    CHECK_EQ(AudioVolumeTransition(5, 0, 0x50, 0, false, &resumed, &paused), kAudioPause);
+    CHECK_EQ(AudioVolumeTransition(5, 0, 0x50, 0, false, &resumed, &paused), kAudioNoAction);
+    CHECK_EQ(AudioVolumeTransition(5, 1, 0x50, 0, false, &resumed, &paused), kAudioResume);
+    CHECK_EQ(AudioVolumeTransition(5, 2, 0x50, 0, false, &resumed, &paused), kAudioNoAction);
+    CHECK_EQ(AudioVolumeTransition(6, 0, 0x60, 0, false, &resumed, &paused), kAudioReleaseIpod);
+    CHECK_EQ(AudioVolumeTransition(6, 1, 0x60, 0, false, &resumed, &paused), kAudioNoAction);
+    CHECK_EQ(AudioVolumeTransition(9, 0, 0x50, 0, false, &resumed, &paused), kAudioNoAction);
+    CHECK_EQ(AudioVolumeTransition(8, 0, 0x50, 1, false, &resumed, &paused), kAudioPause);
+    CHECK_EQ(AudioVolumeTransition(8, 1, 0x50, 1, false, &resumed, &paused), kAudioNoAction);
+    CHECK_EQ(AudioVolumeTransition(8, 0, 0x50, 1, true, &resumed, &paused), kAudioPause);
+    CHECK_EQ(AudioVolumeTransition(8, 1, 0x50, 1, true, &resumed, &paused), kAudioResume);
+    CHECK_EQ(DecideAudioMuteMediaReaction(false, 0, 1, 1, 9, 10, 0x50, false, 8).set_play_mode, -1);
+    CHECK_EQ(DecideAudioMuteMediaReaction(false, 0, 0, 1, 9, 10, 0x50, false, 8).set_play_mode, 0);
+    CHECK_EQ(DecideAudioMuteMediaReaction(false, 1, 0, 0, 9, 10, 0x50, false, 8).set_play_mode, 1);
+}
+
 static void test_power_decoders() {
     PowerDevStatus dev = {0, 0};
     const uint8_t dev_bytes[5] = {0x05, 0x05, 0x00, 0x00, 0x00};  // CL_S=1, CL_15=1
@@ -171,6 +244,11 @@ static void test_media_main_page_is_phase2_supported() {
     CHECK(ScreenHasPhase2Page(0x50));
     CHECK(ScreenHasPhase2Page(0x51));
     CHECK(ScreenHasPhase2Page(0xb5));
+    CHECK(ScreenHasPhase2Page(0xde));
+    CHECK(ScreenHasPhase2Page(0xe6));
+    CHECK(ScreenHasPhase2Page(0xf6));
+    CHECK(ScreenHasPhase2Page(0xf7));
+    CHECK(ScreenHasPhase2Page(0xfe));
     CHECK(ScreenHasPhase2Page(0xca));
     CHECK(!ScreenHasPhase2Page(0x02));
     // Screen 0x00 is VPopupCom (Task 9); page 0 still has no screen.
@@ -277,6 +355,109 @@ static void test_power_wake_state_cycle_recovers_run() {
     for (int i = 0; i < 5; ++i) CHECK_EQ(kGetAudioModeFromVipMsg[i], expect[i]);
 }
 
+static void test_touch_tone_setup_block() {
+    uint8_t reply[kSetupReplyBytes] = {0x4b, 0, 0xa5, 0, 0, 0, 20};
+    for (unsigned i = 7; i < sizeof(reply); ++i) reply[i] = 0x80 + i;
+    uint8_t write[kSetupWriteBytes] = {};
+    CHECK(IsCompleteSetupReply(reply, sizeof(reply)));
+    for (int enabled = 0; enabled <= 1; ++enabled) {
+        CHECK(BuildPssWriteTouchTone(reply, sizeof(reply), enabled != 0, write));
+        const uint8_t header[] = {0x8c, 1, 0, 27, 0x72, 0x4b, 0xa5, 0, 0, 0, 20};
+        for (unsigned i = 0; i < sizeof(header); ++i) CHECK_EQ(write[i], header[i]);
+        for (int i = 0; i < 20; ++i) CHECK_EQ(write[11 + i], i == 2 ? enabled : reply[7 + i]);
+        CHECK_EQ(reply[9], 0x89);
+    }
+    CHECK(!BuildPssWriteTouchTone(0, 27, true, write));
+    for (int len = 0; len < 27; ++len) CHECK(!BuildPssWriteTouchTone(reply, len, true, write));
+    CHECK(!BuildPssWriteTouchTone(reply, 28, true, write));
+    for (int i = 0; i <= 6; ++i) {
+        if (i == 2) continue;  // any client tag is valid
+        reply[i] ^= 1;
+        CHECK(!BuildPssWriteTouchTone(reply, sizeof(reply), false, write));
+        reply[i] ^= 1;
+    }
+    reply[1] = kPssStatusNotReady;
+    CHECK(!BuildPssWriteTouchTone(reply, sizeof(reply), false, write));
+    CHECK_EQ(write[13], 1);  // rejected replies never produce a partial write
+}
+
+static void test_setup_edits_and_exlap() {
+    uint8_t reply[27] = {0x4b, 0, 0x55, 0, 0, 0, 20, 0xaa, 2, 1, 1, 1};
+    reply[26] = 0xfe;
+    uint8_t write[31] = {};
+    CHECK_EQ(kPssReadReplySub, 0xc9);
+    uint8_t ack[] = {0x4b, 1};
+    CHECK(FailedSetupWrite(0xca, ack, 2));
+    CHECK(!FailedSetupWrite(0xc9, ack, 2));
+    CHECK(!FailedSetupWrite(0xca, ack, 1));
+    ack[1] = 0;
+    CHECK(!FailedSetupWrite(0xca, ack, 2));
+    ack[1] = 2;
+    CHECK(!FailedSetupWrite(0xca, ack, 2));
+    ack[1] = 9;
+    CHECK(FailedSetupWrite(0xca, ack, 2));
+    CHECK(BuildPssSetupWrite(reply, 27, kSetupRegion, 4, write));
+    CHECK_EQ(write[4 + 0x0b], 4);
+    reply[kSetupRegion] = write[4 + 0x0b];
+    CHECK(BuildPssSetupWrite(reply, 27, kSetupTouchTone, 0, write));
+    CHECK_EQ(write[13], 0);
+    CHECK_EQ(write[15], 4);
+    CHECK_EQ(write[30], 0xfe);
+    CHECK(BuildPssSetupWrite(reply, 27, kSetupActive, 1, write));
+    CHECK_EQ(write[4 + 0x16], 1);
+    CHECK(!BuildPssSetupWrite(reply, 27, kSetupActive, 2, write));
+    CHECK(!BuildPssSetupWrite(reply, 27, kSetupClock, 2, write));
+    CHECK(!BuildPssSetupWrite(reply, 27, kSetupBrightness, 5, write));
+    CHECK(!BuildPssSetupWrite(reply, 27, kSetupRegion, 5, write));
+    CHECK(BuildPssSetupWrite(reply, 27, kSetupRegion, 0xff, write));
+    CHECK(BuildPssSetupWrite(reply, 27, kSetupBrightness, 4, write));
+    CHECK_EQ(write[12], 4);
+    uint8_t exlap[] = {0x60, 0, 0, 0, 0, 0, 1, 1};
+    bool enabled = false;
+    for (int n = 0; n < 8; ++n) CHECK(!DecodeExlapReply(exlap, n, &enabled));
+    CHECK(!DecodeExlapReply(reply, 27, &enabled));
+    CHECK(DecodeExlapReply(exlap, 8, &enabled) && enabled);
+    exlap[7] = 2;
+    CHECK(DecodeExlapReply(exlap, 8, &enabled) && !enabled);
+    exlap[1] = 10;
+    CHECK(!DecodeExlapReply(exlap, 8, &enabled));
+    exlap[1] = 2;
+    CHECK(DecodeExlapReply(exlap, 2, &enabled) && enabled);
+    CHECK_EQ(reply[11], 4);
+}
+
+static void test_factory_reset_commands() {
+    for (int row = -1; row < 10; ++row) {
+        CHECK_EQ(FactoryResetAvailable(row, true, false, true, false), row == 1 || (row >= 3 && row <= 8));
+        CHECK_EQ(FactoryResetAvailable(row, false, true, false, true), row >= 3 && row <= 6);
+    }
+    CHECK(!FactoryResetAvailable(7, false, false, true, false));
+    CHECK(!FactoryResetAvailable(7, true, true, true, false));
+    CHECK(!FactoryResetAvailable(8, true, false, false, false));
+    CHECK(!FactoryResetAvailable(8, true, false, true, true));
+    CHECK(!FactoryResetAvailable(1, true, false, true, true));
+    CHECK(!FactoryResetAvailable(1, true, true, true, false));
+    const uint8_t media[] = {0x71, 4, 0, 0};
+    const uint8_t phone[] = {0x71, 7, 0, 0};
+    const uint8_t sound[] = {0x3e, 0, 0, 2, 0x16, 0};
+    const uint8_t name[] = {0x22, 0x3e, 0, 9, 8, 'V', 'W', ' ', 'R', 'a', 'd', 'i', 'o'};
+    CHECK(!memcmp(kFactoryMedia, media, sizeof(media)));
+    CHECK(!memcmp(kFactoryPhone, phone, sizeof(phone)));
+    CHECK(!memcmp(kFactorySound, sound, sizeof(sound)));
+    CHECK(!memcmp(kFactoryRadioName, name, sizeof(name)));
+    CHECK_EQ(kFactoryBtName[5], 0x0b);
+    CHECK_EQ(kFactoryBtName[10], 40);
+    for (unsigned i = 11; i < sizeof(kFactoryBtName); ++i) CHECK_EQ(kFactoryBtName[i], 0);
+    CHECK_EQ(kFactoryPreferList[5], 0x5b);
+    CHECK_EQ((kFactoryPreferList[9] << 8) | kFactoryPreferList[10], 10 * 72);
+    CHECK_EQ((kFactoryPreferList[2] << 8) | kFactoryPreferList[3], 10 * 72 + 7);
+    for (unsigned i = 11; i < sizeof(kFactoryPreferList); ++i) CHECK_EQ(kFactoryPreferList[i], 0);
+    CHECK_EQ(kFactoryCmList[0], 0x82);
+    CHECK_EQ(kFactoryCmList[1], 9);
+    CHECK_EQ((kFactoryCmList[2] << 8) | kFactoryCmList[3], 10 * 51);
+    for (unsigned i = 4; i < sizeof(kFactoryCmList); ++i) CHECK_EQ(kFactoryCmList[i], 0);
+}
+
 static void test_setup_newblk_language_decision() {
     // VPSSProxy::RecieveVmfMsg 0x001c5a90, block 0x4b: status 0 is a good
     // read, statuses with a bit in 0x3ec fail, 1 / 4 / >= 10 are ignored.
@@ -316,6 +497,23 @@ static void test_setup_newblk_language_decision() {
         CHECK_EQ(lang, expect[i]);
     }
     CHECK(!RegionToLanguage(0, 1, 0, 0));
+
+    const int codes[] = {2, 0x17, 0x1a, 0x10, 0x14};
+    for (int slot = 0; slot < 5; ++slot) {
+        CHECK_EQ(BapLanguageCode(slot, 2, 2), codes[slot]);
+        CHECK_EQ(BapLanguageCode(slot, 1, 2), slot < 2 ? codes[slot] : 0);
+        CHECK_EQ(BapLanguageCode(slot, 2, 1), 0);
+    }
+    CHECK_EQ(BapLanguageCode(-1, 2, 2), 0);
+    CHECK_EQ(BapLanguageCode(5, 2, 2), 0);
+    CHECK(!VehicleLanguageChanged(0, 1, 1, 9, 0, &lang));
+    CHECK(!VehicleLanguageChanged(0xff, 1, 0, 9, 0, &lang));
+    CHECK(!VehicleLanguageChanged(0xff, 1, 1, 9, 1, &lang));
+    CHECK(!VehicleLanguageChanged(0xff, 1, 1, 3, 1, &lang));
+    CHECK(VehicleLanguageChanged(0xff, 1, 1, 2, 1, &lang));
+    CHECK_EQ(lang, 0);
+    CHECK(VehicleLanguageChanged(0xff, 2, 1, 0x0d, 0, &lang));
+    CHECK_EQ(lang, 3);
     // OnSendPSSReadSystemSetupStatusRequest 0x001c3ce0: group 0x8c, sub 0,
     // length 6, read block 0x4b of PSS group 0x72.
     const uint8_t req[10] = {0x8c, 0x00, 0x00, 0x06, 0x72, 0x4b, 0x00, 0x00, 0x00, 0x14};
@@ -1154,6 +1352,9 @@ int main() {
     RUN_TEST(test_media_main_page_is_phase2_supported);
     RUN_TEST(test_power_run_boot_order);
     RUN_TEST(test_power_wake_state_cycle_recovers_run);
+    RUN_TEST(test_touch_tone_setup_block);
+    RUN_TEST(test_setup_edits_and_exlap);
+    RUN_TEST(test_factory_reset_commands);
     RUN_TEST(test_setup_newblk_language_decision);
     RUN_TEST(test_setup_read_retry_on_not_ready);
     RUN_TEST(test_setup_read_retry_state_resets);
@@ -1176,6 +1377,9 @@ int main() {
     RUN_TEST(test_media_proxy_rx_routing_and_browse);
     RUN_TEST(test_media_proxy_tx_helpers);
     RUN_TEST(test_media_proxy_mount_status);
+    RUN_TEST(test_audio_settings);
+    RUN_TEST(test_audio_requests);
+    RUN_TEST(test_audio_volume_edges);
     RUN_TEST(test_audio_mute_media_reaction);
     RUN_TEST(test_media_popup_key_sets);
     RUN_TEST(test_popup_com_messages);
